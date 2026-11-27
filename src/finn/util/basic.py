@@ -89,6 +89,7 @@ vitis_part_map = dict()
 vitis_part_map["U50"] = "xcu50-fsvh2104-2L-e"
 vitis_part_map["U200"] = "xcu200-fsgd2104-2-e"
 vitis_part_map["U250"] = "xcu250-figd2104-2L-e"
+vitis_part_map["U280"] = "xcu280-fsvh2892-2L-e"
 vitis_part_map["U55C"] = "xcu55c-fsvh2892-2L-e"
 
 vitis_default_platform = dict()
@@ -98,6 +99,7 @@ vitis_default_platform["U200"] = "xilinx_u200_gen3x16_xdma_2_202110_1"
 # [VPL 18-1000] routing crash (partially-conflicted nets) on this newer U250
 # shell, so the Alveo BNN CI tests run on U55C instead.
 vitis_default_platform["U250"] = "xilinx_u250_gen3x16_xdma_4_1_202210_1"
+vitis_default_platform["U280"] = "xilinx_u280_gen3x16_xdma_1_202211_1"
 vitis_default_platform["U55C"] = "xilinx_u55c_gen3x16_xdma_3_202210_1"
 
 # Slash device mappings
