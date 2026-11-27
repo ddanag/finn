@@ -27,14 +27,12 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 import numpy as np
-import os
-from qonnx.core.datatype import DataType
 
 from finn.custom_op.fpgadataflow.hlsbackend import HLSBackend
 from finn.custom_op.fpgadataflow.streamingdatawidthconverter import (
     StreamingDataWidthConverter,
 )
-from finn.util.data_packing import npy_to_rtlsim_input, rtlsim_output_to_npy
+from finn.util.data_packing import hls_datatype_str
 
 # does not do anything at the ONNX node-by-node level, and input-output
 # tensor shapes are the same. performs data width conversion at the rtlsim level
@@ -44,6 +42,19 @@ class StreamingDataWidthConverter_hls(StreamingDataWidthConverter, HLSBackend):
     """Class that corresponds to finn-hlslib StreamingDataWidthConverter_Batch
     function."""
 
+    def get_iowidth_lcm(self):
+        iwidth = self.get_nodeattr("inWidth")
+        owidth = self.get_nodeattr("outWidth")
+        return int(np.lcm(iwidth, owidth))
+
+    def needs_lcm(self):
+        iwidth = self.get_nodeattr("inWidth")
+        owidth = self.get_nodeattr("outWidth")
+        return max(iwidth, owidth) % min(iwidth, owidth) != 0
+
+    def _needs_element_width_split(self):
+        return self.needs_lcm() and self.get_iowidth_lcm() > 8191
+
     def get_nodeattr_types(self):
         my_attrs = {}
         my_attrs.update(StreamingDataWidthConverter.get_nodeattr_types(self))
@@ -51,159 +62,69 @@ class StreamingDataWidthConverter_hls(StreamingDataWidthConverter, HLSBackend):
         return my_attrs
 
     def global_includes(self):
-        self.code_gen_dict["$GLOBALS$"] = ['#include "streamtools.h"']
+        self.code_gen_dict["$GLOBALS$"] = ['#include "dwc.hpp"']
 
     def defines(self, var):
-        numReps = 1
-        numInWords = int(np.prod(self.get_folded_input_shape()[:-1]))
-        inWidth = self.get_nodeattr("inWidth")
-        outWidth = self.get_nodeattr("outWidth")
-        self.code_gen_dict["$DEFINES$"] = [
-            "#define InWidth %d " % inWidth,
-            "#define OutWidth %d " % outWidth,
-            "#define NumInWords %d " % numInWords,
-            "#define numReps %d" % numReps,
-        ]
-        if self.needs_lcm():
-            lcmWidth = self.get_iowidth_lcm()
-            assert numInWords % (lcmWidth / inWidth) == 0, "Error in DWC LCM calculation"
-            numLCMToOut = numInWords // (lcmWidth / inWidth)
-            self.code_gen_dict["$DEFINES$"].append("#define LCMWidth %d" % lcmWidth)
-            self.code_gen_dict["$DEFINES$"].append("#define NumLCMToOut %d" % (numLCMToOut))
-
-    def strm_decl(self):
-        self.code_gen_dict["$STREAMDECLARATIONS$"] = []
-        self.code_gen_dict["$STREAMDECLARATIONS$"].append(
-            'hls::stream<ap_uint<{}>> in0_{} ("in0_{}");'.format(
-                self.get_instream_width(), self.hls_sname(), self.hls_sname()
-            )
-        )
-        self.code_gen_dict["$STREAMDECLARATIONS$"].append(
-            'hls::stream<ap_uint<{}>> out_{} ("out_{}");'.format(
-                self.get_outstream_width(), self.hls_sname(), self.hls_sname()
-            )
-        )
+        self.code_gen_dict["$DEFINES$"] = []
 
     def docompute(self):
-        # TODO continue with fxns below, they are copy-pasted
-        op = "StreamingDataWidthConverter_Batch"
-        if self.needs_lcm():
+        elem_hls_type = hls_datatype_str(self.get_input_datatype())
+        n_in = self.get_folded_input_shape()[-1]
+        n_out = self.get_folded_output_shape()[-1]
+        op = "StreamingDWC"
+        if self._needs_element_width_split():
             self.code_gen_dict["$DOCOMPUTE$"] = [
-                'hls::stream<ap_uint<{}>> intermediate ("intermediate");'.format(
-                    self.get_iowidth_lcm()
-                ),
-                "%s<InWidth, LCMWidth, NumInWords>(in0_%s, intermediate, numReps);"
-                % (op, self.hls_sname()),
-                "%s<LCMWidth, OutWidth, NumLCMToOut>(intermediate, out_%s, numReps);"
-                % (op, self.hls_sname()),
+                'hls::stream<tensor<%s,1>> intermediate ("intermediate");' % elem_hls_type,
+                "%s<%s,%d,1>(in0_V, intermediate);" % (op, elem_hls_type, n_in),
+                "%s<%s,1,%d>(intermediate, out0_V);" % (op, elem_hls_type, n_out),
+            ]
+        elif self.needs_lcm():
+            elem_bits = self.get_input_datatype().bitwidth()
+            lcm_elems = self.get_iowidth_lcm() // elem_bits
+            self.code_gen_dict["$DOCOMPUTE$"] = [
+                'hls::stream<tensor<%s,%d>> intermediate ("intermediate");'
+                % (elem_hls_type, lcm_elems),
+                "%s<%s,%d,%d>(in0_V, intermediate);" % (op, elem_hls_type, n_in, lcm_elems),
+                "%s<%s,%d,%d>(intermediate, out0_V);" % (op, elem_hls_type, lcm_elems, n_out),
             ]
         else:
             self.code_gen_dict["$DOCOMPUTE$"] = [
-                "%s<InWidth, OutWidth, NumInWords>(in0_%s, out_%s, numReps);"
-                % (op, self.hls_sname(), self.hls_sname())
+                "%s<%s,%d,%d>(in0_V, out0_V);" % (op, elem_hls_type, n_in, n_out)
             ]
 
     def blackboxfunction(self):
-        in_packed_bits = self.get_instream_width()
-        in_packed_hls_type = "ap_uint<%d>" % in_packed_bits
-        out_packed_bits = self.get_outstream_width()
-        out_packed_hls_type = "ap_uint<%d>" % out_packed_bits
+        elem_hls_type = hls_datatype_str(self.get_input_datatype())
+        n_in = self.get_folded_input_shape()[-1]
+        n_out = self.get_folded_output_shape()[-1]
         self.code_gen_dict["$BLACKBOXFUNCTION$"] = [
-            "void %s(hls::stream<%s > &in0_%s, hls::stream<%s > &out_%s)"
-            % (
-                self.onnx_node.name,
-                in_packed_hls_type,
-                self.hls_sname(),
-                out_packed_hls_type,
-                self.hls_sname(),
-            )
+            "void %s(hls::stream<tensor<%s,%d>> &in0_V, hls::stream<tensor<%s,%d>> &out0_V)"
+            % (self.onnx_node.name, elem_hls_type, n_in, elem_hls_type, n_out)
         ]
 
     def pragmas(self):
         self.code_gen_dict["$PRAGMAS$"] = [
-            "#pragma HLS INTERFACE axis port=in0_" + self.hls_sname()
+            "#pragma HLS INTERFACE axis port=in0_V",
+            "#pragma HLS INTERFACE axis port=out0_V",
+            "#pragma HLS INTERFACE ap_ctrl_none port=return",
+            "#pragma HLS aggregate variable=in0_V compact=bit",
+            "#pragma HLS aggregate variable=out0_V compact=bit",
+            # StreamingDWC moves one word per call, so the top has to call it
+            # free-running, also when it is a single converter
+            "#pragma HLS DATAFLOW disable_start_propagation",
         ]
-        self.code_gen_dict["$PRAGMAS$"].append(
-            "#pragma HLS INTERFACE axis port=out_" + self.hls_sname()
-        )
-        self.code_gen_dict["$PRAGMAS$"].append("#pragma HLS INTERFACE ap_ctrl_none port=return")
-        if self.needs_lcm():
-            self.code_gen_dict["$PRAGMAS$"].append("#pragma HLS DATAFLOW disable_start_propagation")
 
     def execute_node(self, context, graph):
         mode = self.get_nodeattr("exec_mode")
-        node = self.onnx_node
-        exp_shape = self.get_normal_input_shape()
-        folded_ishape = self.get_folded_input_shape()
-
-        # TODO ensure codegen dir exists
         if mode == "cppsim":
-            code_gen_dir = self.get_nodeattr("code_gen_dir_cppsim")
-        elif mode == "rtlsim":
-            code_gen_dir = self.get_nodeattr("code_gen_dir_ipgen")
-        else:
-            raise Exception(
-                """Invalid value for attribute exec_mode! Is currently set to: {}
-            has to be set to one of the following value ("cppsim", "rtlsim")""".format(
-                    mode
-                )
-            )
-
-        inp = context[node.input[0]]
-        assert str(inp.dtype) == "float32", "Input datatype is not float32"
-        assert inp.shape == tuple(exp_shape), "Input shape does not match expected shape."
-
-        if self.get_input_datatype() == DataType["BIPOLAR"]:
-            # store bipolar activations as binary
-            inp = (inp + 1) / 2
-            export_idt = DataType["BINARY"]
-        else:
-            export_idt = self.get_input_datatype()
-        # reshape input into folded shape
-        reshaped_input = inp.reshape(folded_ishape)
-        # make copy before saving array
-        reshaped_input = reshaped_input.copy()
-        np.save(os.path.join(code_gen_dir, "input_0.npy"), reshaped_input)
-
-        if mode == "cppsim":
-            output = inp
+            exp_shape = self.get_normal_input_shape()
+            output = context[self.onnx_node.input[0]]
             output = np.asarray([output], dtype=np.float32).reshape(*exp_shape)
-            context[node.output[0]] = output
+            context[self.onnx_node.output[0]] = output
 
         elif mode == "rtlsim":
-            sim = self.get_rtlsim()
-            nbits = self.get_instream_width()
-            rtlsim_inp = npy_to_rtlsim_input(
-                "{}/input_0.npy".format(code_gen_dir), export_idt, nbits
-            )
-            super().reset_rtlsim(sim)
-            super().toggle_clk(sim)
-            rtlsim_output = self.rtlsim(sim, rtlsim_inp)
-            odt = export_idt
-            target_bits = odt.bitwidth()
-            packed_bits = self.get_outstream_width()
-            out_npy_path = "{}/output.npy".format(code_gen_dir)
-            out_shape = self.get_folded_output_shape()
-            rtlsim_output_to_npy(
-                rtlsim_output, out_npy_path, odt, out_shape, packed_bits, target_bits
-            )
-            # load and reshape output
-            output = np.load(out_npy_path)
-            output = np.asarray([output], dtype=np.float32).reshape(exp_shape)
-            context[node.output[0]] = output
-        else:
-            raise Exception(
-                """Invalid value for attribute exec_mode! Is currently set to: {}
-            has to be set to "rtlsim" """.format(
-                    mode
-                )
-            )
-        # binary -> bipolar if needed
-        if self.get_output_datatype() == DataType["BIPOLAR"]:
-            out = context[node.output[0]]
-            out = 2 * out - 1
-            context[node.output[0]] = out
-        assert context[node.output[0]].shape == tuple(
-            exp_shape
-        ), """Output
-        shape doesn't match expected shape, should be same as input shape"""
+            HLSBackend.execute_node(self, context, graph)
+
+    def ipgen_extra_directives(self):
+        "Return a list of extra tcl directives for HLS synthesis."
+
+        return ["config_compile -pipeline_style flp"]

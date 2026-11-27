@@ -35,24 +35,22 @@ from qonnx.util.basic import get_by_name
 
 
 class InsertTLastMarker(Transformation):
-    """Ensure that the graph is started/terminated with a TLastMarker_hls node, inserting
-    one if necessary.
-    Use constructor args to determine type of TLastMarker to be inserted.
+    """Ensure that the graph is started/terminated with a TLastMarker_rtl node, inserting
+    one if necessary. If both is True, TLAST-stripping markers are also inserted on
+    the graph inputs.
     More information available on the TLastMarker documentation.
     """
 
-    def __init__(self, both=False, external=True, dynamic=True):
+    def __init__(self, both=False):
         super().__init__()
-        self.dyniters = dynamic
-        self.external = external
         self.both = both
 
     def apply(self, model):
         # TODO only makes sense for a pure fpgadataflow graph -- check!
-        graph_out_name = model.graph.output[0].name
+        graph_out_name = model.get_first_global_out()
         final_node = model.find_producer(graph_out_name)
         graph_modified = False
-        if final_node.op_type != "TLastMarker_hls" and not (
+        if final_node.op_type != "TLastMarker_rtl" and not (
             final_node.op_type == "IODMA_hls"
             and get_by_name(final_node.attribute, "direction").s.decode("UTF-8") == "out"
         ):
@@ -71,16 +69,14 @@ class InsertTLastMarker(Transformation):
             # reroute final node output to final_node_out_name
             final_node.output[0] = final_node_out.name
             tlast_node = oh.make_node(
-                "TLastMarker_hls",
+                "TLastMarker_rtl",
                 [final_node_out.name],
                 [graph_out_name],
                 NumIters=num_iters,
                 StreamWidth=stream_width,
                 ElemWidth=elem_width,
-                DynIters=(1 if self.dyniters else 0),
                 Direction="out",
-                Protocol=("external" if self.external else "internal"),
-                domain="finn.custom_op.fpgadataflow.hls",
+                domain="finn.custom_op.fpgadataflow.rtl",
                 backend="fpgadataflow",
             )
             model.graph.node.append(tlast_node)
@@ -109,7 +105,7 @@ class InsertTLastMarker(Transformation):
                 ):
                     continue
                 # 2. node is either a TLastMarker or an input IODMA
-                if first_node.op_type != "TLastMarker_hls" and not (
+                if first_node.op_type != "TLastMarker_rtl" and not (
                     first_node.op_type == "IODMA_hls"
                     and get_by_name(first_node.attribute, "direction").s.decode("UTF-8") == "in"
                 ):
@@ -118,9 +114,15 @@ class InsertTLastMarker(Transformation):
                     inp_idx = list(first_node.input).index(graph_in_name)
                     if inp_idx > 0:
                         if first_node.op_type.startswith("MVAU") and inp_idx == 1:
-                            stream_width = int(custom_op.get_weightstream_width())
-                        elif first_node.op_type.startswith("AddStreams") and inp_idx == 1:
-                            stream_width = int(custom_op.get_instream_width())
+                            stream_width = int(custom_op.get_instream_width(1))
+                        elif (
+                            first_node.op_type.startswith("ElementwiseAdd")
+                            and inp_idx == 1
+                            and custom_op.get_nodeattr("lhs_style") == "input"
+                            and custom_op.get_nodeattr("rhs_style") == "input"
+                        ):
+                            # only handle ElementwiseAdd with two dynamic inputs (not const)
+                            stream_width = int(custom_op.get_instream_width(1))
                         else:
                             raise Exception("No method to determine stream width")
                     else:
@@ -141,16 +143,14 @@ class InsertTLastMarker(Transformation):
                     # reroute final node output to first_node_in_name
                     first_node.input[inp_idx] = first_node_in.name
                     tlast_node = oh.make_node(
-                        "TLastMarker_hls",
+                        "TLastMarker_rtl",
                         [graph_in_name],
                         [first_node_in.name],
                         NumIters=num_iters,
                         StreamWidth=stream_width,
                         ElemWidth=elem_width,
-                        DynIters=(1 if self.dyniters else 0),
                         Direction="in",
-                        Protocol=("external" if self.external else "internal"),
-                        domain="finn.custom_op.fpgadataflow.hls",
+                        domain="finn.custom_op.fpgadataflow.rtl",
                         backend="fpgadataflow",
                     )
                     model.graph.node.insert(insert_idx, tlast_node)

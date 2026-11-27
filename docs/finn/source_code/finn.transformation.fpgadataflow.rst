@@ -70,6 +70,30 @@ finn.transformation.fpgadataflow.derive\_characteristic
    :undoc-members:
    :show-inheritance:
 
+finn.transformation.fpgadataflow.fifo\_sizing.derive\_fifo\_sizes
+-----------------------------------------------------------------
+
+.. automodule:: finn.transformation.fpgadataflow.fifo_sizing.derive_fifo_sizes
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+finn.transformation.fpgadataflow.fifo\_sizing.tav
+------------------------------------------------------------
+
+.. automodule:: finn.transformation.fpgadataflow.fifo_sizing.tav
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+finn.transformation.fpgadataflow.fifo\_sizing.tree\_models.base
+---------------------------------------------------------------
+
+.. automodule:: finn.transformation.fpgadataflow.fifo_sizing.tree_models.base
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 finn.transformation.fpgadataflow.externalize\_params
 ------------------------------------------------------------
 
@@ -146,18 +170,27 @@ finn.transformation.fpgadataflow.insert\_tlastmarker
    :undoc-members:
    :show-inheritance:
 
-finn.transformation.fpgadataflow.make\_pynq\_driver
-----------------------------------------------------------
+finn.transformation.fpgadataflow.loop\_rolling
+-------------------------------------------------
 
-.. automodule:: finn.transformation.fpgadataflow.make_pynq_driver
+.. automodule:: finn.transformation.fpgadataflow.loop_rolling
    :members:
    :undoc-members:
    :show-inheritance:
 
-finn.transformation.fpgadataflow.make\_zynq\_proj
+
+finn.transformation.fpgadataflow.make\_pynq\_driver
 ----------------------------------------------------------
 
-.. automodule:: finn.transformation.fpgadataflow.make_zynq_proj
+.. automodule:: finn.transformation.fpgadataflow.make_driver
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+finn.transformation.fpgadataflow.make\_pynq\_proj
+----------------------------------------------------------
+
+.. automodule:: finn.transformation.fpgadataflow.make_pynq_proj
   :members:
   :undoc-members:
   :show-inheritance:
@@ -205,6 +238,14 @@ finn.transformation.fpgadataflow.prepare\_rtlsim
    :undoc-members:
    :show-inheritance:
 
+finn.transformation.fpgadataflow.raise\_scalar\_to\_rank1
+-------------------------------------------------------------
+
+.. automodule:: finn.transformation.fpgadataflow.raise_scalar_to_rank1
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 finn.transformation.fpgadataflow.replace\_verilog\_relpaths
 ------------------------------------------------------------------
 
@@ -237,18 +278,18 @@ finn.transformation.fpgadataflow.set\_folding
   :undoc-members:
   :show-inheritance:
 
-finn.transformation.fpgadataflow.specialize\_layers
+finn.transformation.fpgadataflow.set\_loop\_boundary
 -------------------------------------------------------
 
-.. automodule:: finn.transformation.fpgadataflow.specialize_layers
+.. automodule:: finn.transformation.fpgadataflow.set_loop_boundary
   :members:
   :undoc-members:
   :show-inheritance:
 
-finn.transformation.fpgadataflow.synth\_ooc
----------------------------------------------
+finn.transformation.fpgadataflow.specialize\_layers
+-------------------------------------------------------
 
-.. automodule:: finn.transformation.fpgadataflow.synth_ooc
+.. automodule:: finn.transformation.fpgadataflow.specialize_layers
   :members:
   :undoc-members:
   :show-inheritance:
@@ -269,10 +310,10 @@ finn.transformation.fpgadataflow.templates
   :undoc-members:
   :show-inheritance:
 
-finn.transformation.fpgadataflow.vitis\_build
+finn.transformation.fpgadataflow.alveo\_build
 -------------------------------------------------
 
-.. automodule:: finn.transformation.fpgadataflow.vitis_build
+.. automodule:: finn.transformation.fpgadataflow.alveo_build
    :members:
    :undoc-members:
    :show-inheritance:

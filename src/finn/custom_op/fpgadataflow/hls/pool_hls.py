@@ -1,4 +1,4 @@
-# Copyright (C) 2023, Advanced Micro Devices, Inc.
+# Copyright (C) 2023-2024, Advanced Micro Devices, Inc.
 # All rights reserved.
 #
 # Redistribution and use in source and binary forms, with or without
@@ -26,32 +26,19 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-import numpy as np
-import os
-from qonnx.core.datatype import DataType
-
 from finn.custom_op.fpgadataflow.hlsbackend import HLSBackend
 from finn.custom_op.fpgadataflow.pool import Pool
-from finn.util.data_packing import npy_to_rtlsim_input, rtlsim_output_to_npy
+from finn.util.data_packing import hls_datatype_str
 
 
 class Pool_hls(Pool, HLSBackend):
-    """Class that corresponds to finn-hlslib Pool_batch function.
-    Requires ConvolutionInputGenerator(depthwise == 1) to format its input
+    """Consolidated HLS pooling: fuses pad<> + input_gen<> + pool<F>()
+    into a single HLS dataflow kernel.
 
-    Input shape (BatchSize,OutImgDim,OutImgDim,TotalKernelSize*Channels)
-    Output shape (BatchSize,OutImgDim,OutImgDim,Channels)
+    Input shape (BatchSize, IFMDim_H, IFMDim_W, Channels)  — raw feature map
+    Output shape (BatchSize, OutImgDim_H, OutImgDim_W, Channels)
 
-    Notes:
-
-    * The input shape was chosen to be compatible with im2col (only true when there
-      is not folding).
-    * The actual data layout produced by the hlslib kernels is different
-      for depthwise ops.
-
-        * depthwise SWG: (1, OFMDim, OFMDim, IFMChannels/PE, K, K, PE)
-
-    Channels can be folded using PE (SIMD from the input perspective)
+    Channels can be folded using PE.
     """
 
     def get_nodeattr_types(self):
@@ -61,203 +48,138 @@ class Pool_hls(Pool, HLSBackend):
         return my_attrs
 
     def global_includes(self):
-        self.code_gen_dict["$GLOBALS$"] = ['#include "activations.hpp"']
-        self.code_gen_dict["$GLOBALS$"] += ['#include "maxpool.h"']
-        self.code_gen_dict["$GLOBALS$"] += ['#include "pool.hpp"']
+        includes = ['#include "pool.hpp"', '#include "input_gen.hpp"']
+        pad = self.get_nodeattr("Padding")
+        if any(p != 0 for p in pad):
+            includes.append('#include "pad.hpp"')
+        self.code_gen_dict["$GLOBALS$"] = includes
 
     def defines(self, var):
-        self.code_gen_dict["$DEFINES$"] = []
-
-        ifm_ch = self.get_nodeattr("Channels")
-        self.code_gen_dict["$DEFINES$"] += ["#define Channels {}".format(ifm_ch)]
-
         pe = self.get_nodeattr("PE")
-        self.code_gen_dict["$DEFINES$"] += ["#define PE {}".format(pe)]
+        ch = self.get_nodeattr("Channels")
+        cf = ch // pe
+        kh, kw = self.get_nodeattr("KernelSize")
+        sh, sw = self.get_nodeattr("Stride")
+        ifm_h, ifm_w = self.get_nodeattr("IFMDim")
+        ofm_h, ofm_w = self.get_nodeattr("OutImgDims")
+        pad = self.get_nodeattr("Padding")
+        has_padding = any(p != 0 for p in pad)
 
-        k = self.get_nodeattr("KernelSize")
-        k_prod = int(np.prod(k))
-        self.code_gen_dict["$DEFINES$"] += ["#define KernelSize {}".format(k_prod)]
+        # Padded dimensions (what input_gen sees)
+        ph = ifm_h + pad[0] + pad[2]
+        pw = ifm_w + pad[1] + pad[3]
 
-        odims = self.get_nodeattr("OutImgDims")
-        total_odim = np.prod(odims)
-        self.code_gen_dict["$DEFINES$"] += ["#define OFMDimTotal {}".format(total_odim)]
-
-        numReps = self.get_nodeattr("BatchSize")
-        self.code_gen_dict["$DEFINES$"] += ["#define numReps {}".format(numReps)]
-
-    def read_npy_data(self):
-        code_gen_dir = self.get_nodeattr("code_gen_dir_cppsim")
-        dtype = self.get_input_datatype()
-        if dtype == DataType["BIPOLAR"]:
-            # use binary for bipolar storage
-            dtype = DataType["BINARY"]
-        elem_bits = dtype.bitwidth()
-        packed_bits = self.get_instream_width()
-        packed_hls_type = "ap_uint<%d>" % packed_bits
-        elem_hls_type = dtype.get_hls_datatype_str()
-        npy_type = "float"
-        npy_in = "%s/input_0.npy" % code_gen_dir
-        self.code_gen_dict["$READNPYDATA$"] = []
-        self.code_gen_dict["$READNPYDATA$"].append(
-            'npy2apintstream<%s, %s, %d, %s>("%s", in0_%s, false);'
-            % (
-                packed_hls_type,
-                elem_hls_type,
-                elem_bits,
-                npy_type,
-                npy_in,
-                self.hls_sname(),
-            )
-        )
+        defines = [
+            "static constexpr unsigned PE = {};".format(pe),
+            "static constexpr unsigned CF = {};".format(cf),
+            "static constexpr unsigned H = {};".format(ph),
+            "static constexpr unsigned W = {};".format(pw),
+            "static constexpr unsigned KH = {};".format(kh),
+            "static constexpr unsigned KW = {};".format(kw),
+            "static constexpr unsigned SH = {};".format(sh),
+            "static constexpr unsigned SW = {};".format(sw),
+            "static constexpr unsigned OH = {};".format(ofm_h),
+            "static constexpr unsigned OW = {};".format(ofm_w),
+        ]
+        if has_padding:
+            defines += [
+                "static constexpr unsigned IFM_H = {};".format(ifm_h),
+                "static constexpr unsigned IFM_W = {};".format(ifm_w),
+                "static constexpr unsigned PAD_N = {};".format(pad[0]),
+                "static constexpr unsigned PAD_W = {};".format(pad[1]),
+                "static constexpr unsigned PAD_S = {};".format(pad[2]),
+                "static constexpr unsigned PAD_E = {};".format(pad[3]),
+            ]
+        self.code_gen_dict["$DEFINES$"] = defines
 
     def docompute(self):
-        idt = self.get_input_datatype()
-        i_hls_dt = idt.get_hls_datatype_str()
-        odt = self.get_output_datatype()
-        o_hls_dt = odt.get_hls_datatype_str()
-        size = self.get_nodeattr("Size")
-        accum_bits = self.get_nodeattr("AccumBits")
-        self.code_gen_dict["$DOCOMPUTE$"] = []
-
+        pe = self.get_nodeattr("PE")
         fxn = self.get_nodeattr("Function")
+        idt = self.get_input_datatype()
+        odt = self.get_output_datatype()
+        i_tensor_dt = "tensor<%s, %d>" % (hls_datatype_str(idt), pe)
+        o_tensor_dt = "tensor<%s, %d>" % (hls_datatype_str(odt), pe)
+
+        pad = self.get_nodeattr("Padding")
+        has_padding = any(p != 0 for p in pad)
+
+        lines = []
+
+        # Pool functor type (template parameter F of pool<F>())
         if fxn == "MaxPool":
-            self.code_gen_dict["$DOCOMPUTE$"] += [
-                "MaxPoolFunction<{},KernelSize> pool_fxn;".format(i_hls_dt)
-            ]
+            pool_type = "MaxPool<%s>" % o_tensor_dt
         elif fxn == "QuantAvgPool":
-            if idt.signed():
-                act_hls_dt = "ap_int<{}>".format(accum_bits)
-            else:
-                act_hls_dt = "ap_uint<{}>".format(accum_bits)
-            self.code_gen_dict["$DOCOMPUTE$"] += [
-                "QuantAvgPoolFunction<{},{},{}> pool_fxn;".format(act_hls_dt, o_hls_dt, size)
-            ]
+            shift = self.get_nodeattr("Size")
+            accum_bits = self.get_nodeattr("AccumBits")
+            act_tensor_dt = "tensor<ap_%sint<%d>, %d>" % (
+                "" if idt.signed() else "u",
+                accum_bits,
+                pe,
+            )
+            pool_type = "QuantAvgPool<%s,%s,%d>" % (o_tensor_dt, act_tensor_dt, shift)
         else:
-            raise Exception("Pool_Batch doesn't currently support " + fxn)
+            raise Exception("Pool doesn't currently support " + fxn)
 
-        self.code_gen_dict["$DOCOMPUTE$"] += [
-            """Pool_batch<Channels, PE, KernelSize,Slice<{} >, Slice< {} > >
-        (in0_{}, out_{}, pool_fxn, OFMDimTotal*numReps);""".format(
-                i_hls_dt, o_hls_dt, self.hls_sname(), self.hls_sname()
+        # input_gen loop nest for depthwise 2D pooling with stride:
+        #   for oh in OH: for ow in OW: for cf in CF: for kh in KH: for kw in KW:
+        #     addr = (oh*SH+kh)*W*CF + (ow*SW+kw)*CF + cf
+        # M=2: flit_t last marker fires upon completion of 2 innermost loops
+        #       (KW and KH), i.e. every KH*KW = K elements — one kernel window.
+        ig_call = "input_gen<2, H*W*CF, OH, SH*W*CF, OW, SW*CF, CF, 1, KH, W*CF, KW, CF>"
+        flit_dt = "flit_t<%s>" % i_tensor_dt
+        pool_call = "pool<%s>" % pool_type
+
+        if has_padding:
+            # Pad value expression
+            pad_val = self.get_nodeattr("PadValue")
+            lines.append('static hls::stream<%s>  padded("padded");' % i_tensor_dt)
+            lines.append("#pragma HLS stream depth=2 variable=padded")
+            lines.append('static hls::stream<%s>  feed("feed");' % flit_dt)
+            lines.append("#pragma HLS stream depth=2 variable=feed")
+            # Build pad value initializer (broadcasting constructor)
+            lines.append(
+                "pad<IFM_H, IFM_W, CF, PAD_N, PAD_E, PAD_S, PAD_W>"
+                "(in0_V, padded, %s(%s(%d)));" % (i_tensor_dt, hls_datatype_str(idt), pad_val)
             )
-        ]
+            lines.append("%s(padded, feed);" % ig_call)
+            lines.append("%s(feed, out0_V);" % pool_call)
+        else:
+            lines.append('static hls::stream<%s>  feed("feed");' % flit_dt)
+            lines.append("#pragma HLS stream depth=2 variable=feed")
+            lines.append("%s(in0_V, feed);" % ig_call)
+            lines.append("%s(feed, out0_V);" % pool_call)
 
-    def dataoutstrm(self):
-        code_gen_dir = self.get_nodeattr("code_gen_dir_cppsim")
-        dtype = self.get_output_datatype()
-        if dtype == DataType["BIPOLAR"]:
-            # use binary for bipolar storage
-            dtype = DataType["BINARY"]
-        elem_bits = dtype.bitwidth()
-        packed_bits = self.get_outstream_width()
-        packed_hls_type = "ap_uint<%d>" % packed_bits
-        elem_hls_type = dtype.get_hls_datatype_str()
-        npy_type = "float"
-        npy_out = "%s/output.npy" % code_gen_dir
-        oshape = self.get_folded_output_shape()
-        oshape_cpp_str = str(oshape).replace("(", "{").replace(")", "}")
+        self.code_gen_dict["$DOCOMPUTE$"] = lines
 
-        self.code_gen_dict["$DATAOUTSTREAM$"] = [
-            'apintstream2npy<%s, %s, %d, %s>(out_%s, %s, "%s", false);'
-            % (
-                packed_hls_type,
-                elem_hls_type,
-                elem_bits,
-                npy_type,
-                self.hls_sname(),
-                oshape_cpp_str,
-                npy_out,
-            )
-        ]
+    def pragmas(self):
+        super().pragmas()
+        self.code_gen_dict["$PRAGMAS$"].append("#pragma HLS dataflow disable_start_propagation")
+        self.code_gen_dict["$PRAGMAS$"].append("#pragma HLS aggregate variable=in0_V compact=bit")
+        self.code_gen_dict["$PRAGMAS$"].append("#pragma HLS aggregate variable=out0_V compact=bit")
+
+    def timeout_value(self):
+        """The cppsim loop stops after this many consecutive calls without
+        output.  input_gen must buffer up to (KH-1) padded rows of CF folds
+        before the first window completes, which exceeds the default of 1000
+        for wide/deeply folded inputs and left the final stream read blocking
+        forever.  Bound it by the expected cycle count instead."""
+        self.code_gen_dict["$TIMEOUT_VALUE$"] = [str(self.get_exp_cycles() + 1000)]
+
+    def ipgen_extra_directives(self):
+        "Return a list of extra tcl directives for HLS synthesis."
+        return ["config_compile -pipeline_style flp"]
 
     def blackboxfunction(self):
-        packed_ibits = self.get_instream_width()
-        packed_in_hls_type = "ap_uint<%d>" % packed_ibits
+        pe = self.get_nodeattr("PE")
+        idt = self.get_input_datatype()
+        odt = self.get_output_datatype()
+        i_tensor_dt = "tensor<%s, %d>" % (hls_datatype_str(idt), pe)
+        o_tensor_dt = "tensor<%s, %d>" % (hls_datatype_str(odt), pe)
 
-        packed_obits = self.get_outstream_width()
-        packed_out_hls_type = "ap_uint<%d>" % packed_obits
         self.code_gen_dict["$BLACKBOXFUNCTION$"] = [
-            "void %s(hls::stream<%s > &in0_%s, hls::stream<%s > &out_%s)"
-            % (
-                self.onnx_node.name,
-                packed_in_hls_type,
-                self.hls_sname(),
-                packed_out_hls_type,
-                self.hls_sname(),
-            )
+            "void %s(hls::stream<%s> &in0_V, hls::stream<%s> &out0_V)"
+            % (self.onnx_node.name, i_tensor_dt, o_tensor_dt)
         ]
 
     def execute_node(self, context, graph):
-        mode = self.get_nodeattr("exec_mode")
-        node = self.onnx_node
-        exp_ishape = self.get_normal_input_shape()
-        folded_ishape = self.get_folded_input_shape()
-        exp_oshape = self.get_normal_output_shape()
-
-        # TODO ensure codegen dir exists
-        if mode == "cppsim":
-            code_gen_dir = self.get_nodeattr("code_gen_dir_cppsim")
-        elif mode == "rtlsim":
-            code_gen_dir = self.get_nodeattr("code_gen_dir_ipgen")
-        else:
-            raise Exception(
-                """Invalid value for attribute exec_mode! Is currently set to: {}
-            has to be set to one of the following value ("cppsim", "rtlsim")""".format(
-                    mode
-                )
-            )
-
-        inp = context[node.input[0]]
-
-        assert str(inp.dtype) == "float32", "Input datatype is not float32"
-        assert (
-            inp.shape == exp_ishape
-        ), """Input shape doesn't
-        match expected shape (batch_size,odim,odim,k*k*ifm_ch)."""
-
-        export_idt = self.get_input_datatype()
-        reshaped_input = inp.reshape(folded_ishape)
-
-        np.save(os.path.join(code_gen_dir, "input_0.npy"), reshaped_input)
-
-        if mode == "cppsim":
-            # execute the precompiled model
-            super().exec_precompiled_singlenode_model()
-            # load output npy file
-            super().npy_to_dynamic_output(context)
-            assert (
-                context[node.output[0]].shape == exp_oshape
-            ), "cppsim did not produce expected output shape"
-        elif mode == "rtlsim":
-            sim = self.get_rtlsim()
-            nbits = self.get_instream_width()
-            rtlsim_inp = npy_to_rtlsim_input(
-                "{}/input_0.npy".format(code_gen_dir), export_idt, nbits
-            )
-            super().reset_rtlsim(sim)
-            super().toggle_clk(sim)
-            rtlsim_output = self.rtlsim(sim, rtlsim_inp)
-            odt = self.get_output_datatype()
-            target_bits = odt.bitwidth()
-            packed_bits = self.get_outstream_width()
-            out_npy_path = "{}/output.npy".format(code_gen_dir)
-            out_shape = self.get_folded_output_shape()
-            rtlsim_output_to_npy(
-                rtlsim_output, out_npy_path, odt, out_shape, packed_bits, target_bits
-            )
-            # load and reshape output
-            output = np.load(out_npy_path)
-            output = np.asarray([output], dtype=np.float32).reshape(*exp_oshape)
-            context[node.output[0]] = output
-        else:
-            raise Exception(
-                """Invalid value for attribute exec_mode! Is currently set to: {}
-            has to be set to one of the following value ("cppsim", "rtlsim")""".format(
-                    mode
-                )
-            )
-
-        assert (
-            context[node.output[0]].shape == exp_oshape
-        ), """Output
-        shape doesn't match expected shape (1, ofm_dim, ofm_dim, k*k*ifm_ch)."""
+        HLSBackend.execute_node(self, context, graph)

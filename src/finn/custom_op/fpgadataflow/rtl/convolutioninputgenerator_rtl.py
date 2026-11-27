@@ -29,8 +29,6 @@
 import math
 import numpy as np
 import os
-import shutil
-from qonnx.core.datatype import DataType
 from qonnx.custom_op.general import im2col
 from qonnx.custom_op.general.im2col import compute_conv_output_dim
 from qonnx.custom_op.registry import getCustomOp
@@ -40,13 +38,6 @@ from finn.custom_op.fpgadataflow.convolutioninputgenerator import (
     ConvolutionInputGenerator,
 )
 from finn.custom_op.fpgadataflow.rtlbackend import RTLBackend
-from finn.util.basic import get_rtlsim_trace_depth, make_build_dir
-from finn.util.data_packing import npy_to_rtlsim_input, rtlsim_output_to_npy
-
-try:
-    from pyverilator import PyVerilator
-except ModuleNotFoundError:
-    PyVerilator = None
 
 # RTL Convolution Input Generator / Sliding Window Generator (SWG)
 # Matches and extends the functionality of all ConvolutionInputGenerator_* functions
@@ -162,12 +153,20 @@ class ConvolutionInputGenerator_rtl(ConvolutionInputGenerator, RTLBackend):
                 ) = self.get_1d_conv_attrs_normalized()
 
                 if depthwise:
-                    exp_cycles = (
-                        +ofm_dim_w * k_w * channel_factor
-                        + channel_factor * (k_w - 1) * (stride_w - 1)
-                        - (k_w - 1)
-                        + 2
+                    # Depthwise windows are emitted channel-fold-major, i.e. the buffered
+                    # window is replayed once per channel fold. Frames therefore cannot
+                    # overlap in the buffer: the last window's remaining
+                    # (channel_factor - 1) replays run after its last input row arrived
+                    # and the next frame is only read once they are done. The output
+                    # side bounds the throughput when windows overlap (k_w > stride_w),
+                    # the input side (plus the per-window refill stall of non-overlapping
+                    # windows) when they do not. Calibrated against XSI for k_w == ifm_w
+                    # (global pooling), k_w > stride_w and k_w == stride_w within 1%.
+                    cycles_out = ofm_dim_w * k_w * channel_factor + (channel_factor - 1) * k_w
+                    cycles_in = ifm_dim_w * channel_factor + channel_factor * (k_w - 1) * (
+                        stride_w - 1
                     )
+                    exp_cycles = max(cycles_out, cycles_in) + 2
                 else:
                     exp_cycles = ofm_dim_w * k_w * channel_factor + 2
             else:
@@ -186,7 +185,7 @@ class ConvolutionInputGenerator_rtl(ConvolutionInputGenerator, RTLBackend):
 
         return int(exp_cycles)
 
-    def bram_estimation(self):
+    def bram_estimation(self, fpgapart):
         simd = self.get_nodeattr("SIMD")
         ram_style = self.get_nodeattr("ram_style")
         impl_style = self.select_impl_style()
@@ -246,7 +245,7 @@ class ConvolutionInputGenerator_rtl(ConvolutionInputGenerator, RTLBackend):
         else:
             return 0
 
-    def lut_estimation(self):
+    def lut_estimation(self, fpgapart):
         simd = self.get_nodeattr("SIMD")
         ram_style = self.get_nodeattr("ram_style")
         buffer_width = simd * self.get_input_datatype().bitwidth()
@@ -257,7 +256,7 @@ class ConvolutionInputGenerator_rtl(ConvolutionInputGenerator, RTLBackend):
             ram_luts = 0
         return 300 + ram_luts
 
-    def uram_estimation(self):
+    def uram_estimation(self, fpgapart):
         simd = self.get_nodeattr("SIMD")
         ram_style = self.get_nodeattr("ram_style")
         impl_style = self.select_impl_style()
@@ -285,9 +284,40 @@ class ConvolutionInputGenerator_rtl(ConvolutionInputGenerator, RTLBackend):
         else:
             return 0
 
+    def uram_efficiency_estimation(self, fpgapart):
+        # TODO: Versal URAM supports flexible bit widths (9/18/36/72) unlike
+        # UltraScale+ which only supports 72-bit. This could improve efficiency
+        # for narrow data types on Versal devices.
+        simd = self.get_nodeattr("SIMD")
+        ram_style = self.get_nodeattr("ram_style")
+        impl_style = self.select_impl_style()
+        [k_h, k_w] = self.get_nodeattr("ConvKernelDim")
+        [ifm_dim_h, ifm_dim_w] = self.get_nodeattr("IFMDim")
+        [dilation_h, dilation_w] = self.get_nodeattr("Dilation")
+
+        if ram_style != "ultra":
+            return 1
+
+        buffer_width = simd * self.get_input_datatype().bitwidth()
+        if impl_style == "default":
+            buffer_depth = self.get_buffer_depth()
+            buffer_count = 1
+        elif impl_style == "parallel":
+            if ifm_dim_h == 1 or ifm_dim_w == 1:
+                return 1  # 1D case (no line buffers needed)
+            kernel_width = (k_w - 1) * dilation_w + 1
+            buffer_depth = (ifm_dim_w - kernel_width) + ifm_dim_w * (dilation_h - 1)
+            buffer_count = k_h - 1
+
+        uram_est = self.uram_estimation(fpgapart)
+        if uram_est == 0:
+            return 1
+        used_bits = buffer_width * buffer_depth * buffer_count
+        uram_est_capacity = uram_est * 72 * 4096
+        return used_bits / uram_est_capacity
+
     def execute_node(self, context, graph):
         mode = self.get_nodeattr("exec_mode")
-        code_gen_dir = self.get_nodeattr("code_gen_dir_ipgen")
 
         if mode == "cppsim":
             ConvolutionInputGenerator.execute_node(self, context, graph)
@@ -307,66 +337,7 @@ class ConvolutionInputGenerator_rtl(ConvolutionInputGenerator, RTLBackend):
                 im2col_out = im2col_out.reshape(1, ofm_h, ofm_w, ifm_ch * k_h * k_w)
                 context[node.output[0]] = im2col_out
         elif mode == "rtlsim":
-            node = self.onnx_node
-            exp_ishape = self.get_normal_input_shape()
-            exp_oshape = self.get_normal_output_shape()
-            folded_ishape = self.get_folded_input_shape()
-
-            inp = context[node.input[0]]
-            assert str(inp.dtype) == "float32", "Input datatype is not float32"
-            assert (
-                inp.shape == exp_ishape
-            ), """Input shape doesn't match expected shape (1, ifm_dim, ifm_dim, ifm_ch)."""
-            if self.get_input_datatype() == DataType["BIPOLAR"]:
-                # store bipolar activations as binary
-                inp = (inp + 1) / 2
-                export_idt = DataType["BINARY"]
-            else:
-                export_idt = self.get_input_datatype()
-
-            # reshape input into folded form
-            inp = inp.reshape(folded_ishape)
-            # make copy before saving array
-            reshaped_input = inp.copy()
-            np.save(os.path.join(code_gen_dir, "input_0.npy"), reshaped_input)
-
-            sim = self.get_rtlsim()
-            nbits = self.get_instream_width()
-            rtlsim_inp = npy_to_rtlsim_input(
-                "{}/input_0.npy".format(code_gen_dir), export_idt, nbits
-            )
-            super().reset_rtlsim(sim)
-            super().toggle_clk(sim)
-            rtlsim_output = self.rtlsim(sim, rtlsim_inp)
-            odt = export_idt
-            target_bits = odt.bitwidth()
-            packed_bits = self.get_outstream_width()
-            out_npy_path = "{}/output.npy".format(code_gen_dir)
-            out_shape = self.get_folded_output_shape()
-            rtlsim_output_to_npy(
-                rtlsim_output, out_npy_path, odt, out_shape, packed_bits, target_bits
-            )
-            # load and reshape output
-            output = np.load(out_npy_path)
-            output = np.asarray([output], dtype=np.float32).reshape(*exp_oshape)
-            context[node.output[0]] = output
-
-            # binary -> bipolar if needed
-            if self.get_output_datatype() == DataType["BIPOLAR"]:
-                out = context[node.output[0]]
-                out = 2 * out - 1
-                context[node.output[0]] = out
-            assert (
-                context[node.output[0]].shape == exp_oshape
-            ), """Output
-            shape doesn't match expected shape (1, ofm_dim_h, ofm_dim_w, k_h*k_w*ifm_ch)."""
-        else:
-            raise Exception(
-                """Invalid value for attribute exec_mode! Is currently set to: {}
-            has to be set to one of the following value ("cppsim", "rtlsim")""".format(
-                    mode
-                )
-            )
+            RTLBackend.execute_node(self, context, graph)
 
     def prepare_codegen_default(self):
         """Fills code generation dict for the default implementation style by computing
@@ -923,70 +894,38 @@ class ConvolutionInputGenerator_rtl(ConvolutionInputGenerator, RTLBackend):
             ) as f:
                 f.write(template_axilite)
 
-        # Copy static source file for common core components
-        shutil.copy2(os.environ["FINN_ROOT"] + "/finn-rtllib/swg/swg_common.sv", code_gen_dir)
-        shutil.copy2(os.environ["FINN_ROOT"] + "/finn-rtllib/swg/swg_pkg.sv", code_gen_dir)
-
         # set ipgen_path and ip_path so that HLS-Synth transformation
         # and stich_ip transformation do not complain
         self.set_nodeattr("ipgen_path", code_gen_dir)
         self.set_nodeattr("ip_path", code_gen_dir)
 
-    def prepare_rtlsim(self):
-        """Creates a Verilator emulation library for the RTL code generated
-        for this node, sets the rtlsim_so attribute to its path and returns
-        a PyVerilator wrapper around it."""
-        # Modified to use generated (System-)Verilog instead of HLS output products
-
-        if PyVerilator is None:
-            raise ImportError("Installation of PyVerilator is required.")
-
-        code_gen_dir = self.get_nodeattr("code_gen_dir_ipgen")
-        verilog_paths = [code_gen_dir]
+    def get_rtl_file_list(self, abspath=False):
+        if abspath:
+            code_gen_dir = self.get_nodeattr("code_gen_dir_ipgen") + "/"
+            rtllib_dir = os.path.join(os.environ["FINN_ROOT"], "finn-rtllib/swg/")
+        else:
+            code_gen_dir = ""
+            rtllib_dir = ""
         verilog_files = [
-            "swg_pkg.sv",
-            self.get_nodeattr("gen_top_module") + "_wrapper.v",
-            self.get_nodeattr("gen_top_module") + "_impl.sv",
-            "swg_common.sv",
+            rtllib_dir + "swg_pkg.sv",
+            code_gen_dir + self.get_nodeattr("gen_top_module") + "_wrapper.v",
+            code_gen_dir + self.get_nodeattr("gen_top_module") + "_impl.sv",
+            rtllib_dir + "swg_common.sv",
         ]
         if self.get_nodeattr("dynamic_mode"):
-            verilog_files.append(self.get_nodeattr("gen_top_module") + "_axilite.v")
+            verilog_files.append(code_gen_dir + self.get_nodeattr("gen_top_module") + "_axilite.v")
 
-        # build the Verilator emu library
-        sim = PyVerilator.build(
-            verilog_files,
-            build_dir=make_build_dir("pyverilator_" + self.onnx_node.name + "_"),
-            verilog_path=verilog_paths,
-            trace_depth=get_rtlsim_trace_depth(),
-            top_module_name=self.get_verilog_top_module_name(),
-        )
-        # save generated lib filename in attribute
-        self.set_nodeattr("rtlsim_so", sim.lib._name)
-        return sim
+        return verilog_files
 
     def code_generation_ipi(self):
         """Constructs and returns the TCL for node instantiation in Vivado IPI."""
-        code_gen_dir = self.get_nodeattr("code_gen_dir_ipgen")
-
-        sourcefiles = [
-            "swg_pkg.sv",
-            self.get_nodeattr("gen_top_module") + "_wrapper.v",
-            self.get_nodeattr("gen_top_module") + "_impl.sv",
-            "swg_common.sv",
-        ]
-
-        if self.get_nodeattr("dynamic_mode"):
-            sourcefiles += [self.get_nodeattr("gen_top_module") + "_axilite.v"]
-
-        sourcefiles = [os.path.join(code_gen_dir, f) for f in sourcefiles]
-
         cmd = []
-        for f in sourcefiles:
-            cmd += ["add_files -norecurse %s" % (f)]
-        cmd += [
+        for f in self.get_rtl_file_list(abspath=True):
+            cmd.append("add_files -norecurse %s" % f)
+        cmd.append(
             "create_bd_cell -type module -reference %s %s"
             % (self.get_nodeattr("gen_top_module"), self.onnx_node.name)
-        ]
+        )
         return cmd
 
     def get_verilog_top_module_intf_names(self):
@@ -1031,7 +970,7 @@ class ConvolutionInputGenerator_rtl(ConvolutionInputGenerator, RTLBackend):
 
         # update attributes and perform sanity check
         original_buffer_depth = self.get_buffer_depth()
-        self.set_nodeattr("IFMDim", ifm_dim)
+        self.set_nodeattr("IFMDim", list(ifm_dim))
         self.set_nodeattr("OFMDim", ofm_dim)
         self.set_nodeattr("Stride", stride)
         self.set_nodeattr("Dilation", dilation)

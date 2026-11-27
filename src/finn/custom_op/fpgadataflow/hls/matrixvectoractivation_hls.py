@@ -33,7 +33,11 @@ from qonnx.core.datatype import DataType
 
 from finn.custom_op.fpgadataflow.hlsbackend import HLSBackend
 from finn.custom_op.fpgadataflow.matrixvectoractivation import MVAU
-from finn.util.data_packing import npy_to_rtlsim_input, rtlsim_output_to_npy
+from finn.util.data_packing import (
+    hls_datatype_str,
+    npy_to_rtlsim_input,
+    rtlsim_output_to_npy,
+)
 
 # ONNX i/o tensor shape assumptions for MatrixVectorActivation_hls:
 # input 0 is the input tensor, shape (.., i_size) = (..., MW)
@@ -53,9 +57,11 @@ class MVAU_hls(MVAU, HLSBackend):
         my_attrs = {}
         my_attrs.update(MVAU.get_nodeattr_types(self))
         my_attrs.update(HLSBackend.get_nodeattr_types(self))
+        # for HLS MVAU default resType to lut
+        my_attrs["resType"] = ("s", False, "lut", {"auto", "lut", "dsp"})
         return my_attrs
 
-    def lut_estimation(self):
+    def lut_estimation(self, fpgapart):
         """Calculates resource estimations for LUTs based on:
         - FINN-R: An End-to-End Deep-Learning Framework for Fast
         Exploration of Quantized Neural Networks
@@ -67,10 +73,10 @@ class MVAU_hls(MVAU, HLSBackend):
         P = self.get_nodeattr("PE")
         Q = self.get_nodeattr("SIMD")
         MW = self.get_nodeattr("MW")
-        wdt = self.get_weight_datatype()
+        wdt = self.get_input_datatype(1)
         W = wdt.bitwidth()
         # determine tdt with input and weight data types
-        idt = self.get_input_datatype()
+        idt = self.get_input_datatype(0)
         A = idt.bitwidth()
         # parameters from experiments in paper mentioned above
         c0 = 300
@@ -123,9 +129,9 @@ class MVAU_hls(MVAU, HLSBackend):
         P = self.get_nodeattr("PE")
         res_type = self.get_nodeattr("resType")
         Q = self.get_nodeattr("SIMD")
-        wdt = self.get_weight_datatype()
+        wdt = self.get_input_datatype(1)
         W = wdt.bitwidth()
-        idt = self.get_input_datatype()
+        idt = self.get_input_datatype(0)
         A = idt.bitwidth()
         if res_type == "dsp":
             mult_dsp = P * Q * np.ceil((W + A) / 48)  # TODO: more accurate modelling
@@ -133,61 +139,40 @@ class MVAU_hls(MVAU, HLSBackend):
             mult_dsp = 0
         return int(mult_dsp)
 
-    def get_template_param_values(self):
-        """Returns the template parameter values according to input, output and weight
-        data types."""
-        ret = dict()
-        inp_hls_str = self.get_input_datatype().get_hls_datatype_str()
-        out_hls_str = self.get_output_datatype().get_hls_datatype_str()
-        inp_is_binary = self.get_input_datatype() == DataType["BINARY"]
-        # out_is_binary = self.get_output_datatype() == DataType["BINARY"]
-        wt_is_binary = self.get_weight_datatype() == DataType["BINARY"]
-        bin_xnor_mode = self.get_nodeattr("binaryXnorMode") == 1
-        if (inp_is_binary or wt_is_binary) and (not bin_xnor_mode):
-            raise Exception("True binary (non-bipolar) inputs not yet supported")
-        inp_is_bipolar = self.get_input_datatype() == DataType["BIPOLAR"]
-        # out_is_bipolar = self.get_output_datatype() == DataType["BIPOLAR"]
-        wt_is_bipolar = self.get_weight_datatype() == DataType["BIPOLAR"]
-        # reinterpret inp/wt as bipolar if bin_xnor_mode is iset
-        inp_is_bipolar = inp_is_bipolar or (inp_is_binary and bin_xnor_mode)
-        wt_is_bipolar = wt_is_bipolar or (wt_is_binary and bin_xnor_mode)
-        # fill in TSrcI and TWeightI
-        # TODO check these with Giulio
-        # TODO handle non-bipolar binary inputs
-        if inp_is_bipolar and wt_is_bipolar:
-            ret["TSrcI"] = "Recast<XnorMul>"
-            ret["TWeightI"] = "Identity"
-        elif (not inp_is_bipolar) and wt_is_bipolar:
-            ret["TSrcI"] = "Slice<%s>" % inp_hls_str
-            ret["TWeightI"] = "Recast<Binary>"
-        elif inp_is_bipolar and (not wt_is_bipolar):
-            ret["TSrcI"] = "Recast<Binary>"
-            ret["TWeightI"] = "Identity"
-        elif (not inp_is_bipolar) and (not wt_is_bipolar):
-            ret["TSrcI"] = "Slice<%s>" % inp_hls_str
-            ret["TWeightI"] = "Identity"
-
-        # fill in TDstI
-        ret["TDstI"] = "Slice<%s>" % out_hls_str
-
-        return ret
+    def code_generation_ipgen(self, model, fpgapart, clk):
+        """Generates c++ code and tcl script for ip generation."""
+        super().code_generation_ipgen(model, fpgapart, clk)
+        # generate the weight-infrastructure HDL (shared MVAU helper)
+        self.generate_infra_hdl(fpgapart)
 
     def global_includes(self):
-        self.code_gen_dict["$GLOBALS$"] = ['#include "weights.hpp"']
-        self.code_gen_dict["$GLOBALS$"] += ['#include "activations.hpp"']
+        self.code_gen_dict["$GLOBALS$"] = ['#include "activations.hpp"', '#include "mvau.hpp"']
 
         mem_mode = self.get_nodeattr("mem_mode")
-        if mem_mode not in ["internal_embedded", "internal_decoupled", "external"]:
+        if mem_mode not in [
+            "internal_embedded",
+            "internal_decoupled",
+            "external",
+            "external_mem",
+            "dynamic",
+        ]:
             raise Exception(
-                """Please set mem_mode to "internal_embedded", "internal_decoupled", or "external",
-                currently no other parameter value is supported!"""
+                """Please set mem_mode to "internal_embedded", "internal_decoupled", "external",
+                "external_mem", or "dynamic", currently no other parameter value is supported!"""
             )
-        self.code_gen_dict["$GLOBALS$"] += ['#include "mvau.hpp"']
+        if mem_mode == "internal_embedded":
+            self.code_gen_dict["$GLOBALS$"] += ['#include "params.h"']
         if self.calc_tmem() != 0:
             # TODO find a better way of checking for no pregenerated thresholds
             self.code_gen_dict["$GLOBALS$"] += ['#include "thresh.h"']
 
     def defines(self, var):
+        # Tiling (TH>1) is supported by the RTL backend. The HLS
+        # backend implements the untiled MVAU, so TH must be 1 here.
+        assert self.get_nodeattr("TH") == 1, (
+            f"{self.onnx_node.name}: tiled MVAU (TH>1) is only supported by the "
+            "RTL backend (MVAU_rtl). Specialize this node to MVAU_rtl or set TH=1."
+        )
         # Only ipgen mode: Make sure that SIMD parameter satisfies minimum requirements.
         if var == "ipgen":
             SIMD = self.get_nodeattr("SIMD")
@@ -199,93 +184,67 @@ class MVAU_hls(MVAU, HLSBackend):
                 f"and MW={MW} for node: {self.onnx_node.name}."
             )
             assert condition, msg
-        mem_mode = self.get_nodeattr("mem_mode")
-        numInputVectors = list(self.get_nodeattr("numInputVectors"))
-        numReps = np.prod(numInputVectors)
         self.code_gen_dict["$DEFINES$"] = [
-            """#define MW1 {}\n #define MH1 {}\n
-            #define SIMD1 {}\n #define PE1 {}\n #define WMEM1 {}\n
-            #define TMEM1 {}\n #define numReps {}""".format(
+            """static constexpr unsigned MW1 = {};
+            static constexpr unsigned MH1 = {};
+            static constexpr unsigned SIMD1 = {};
+            static constexpr unsigned PE1 = {};""".format(
                 self.get_nodeattr("MW"),
                 self.get_nodeattr("MH"),
                 self.get_nodeattr("SIMD"),
                 self.get_nodeattr("PE"),
-                self.calc_wmem(),
-                self.calc_tmem(),
-                numReps,
             )
         ]
-        if mem_mode == "internal_decoupled" or mem_mode == "external":
-            wdt = self.get_weight_datatype()
-            self.code_gen_dict["$DEFINES$"].append("#define WP1 {}\n".format(wdt.bitwidth()))
 
     def read_npy_data(self):
         code_gen_dir = self.get_nodeattr("code_gen_dir_cppsim")
-        dtype = self.get_input_datatype()
-        if dtype == DataType["BIPOLAR"]:
-            # use binary for bipolar storage
-            dtype = DataType["BINARY"]
-        elem_bits = dtype.bitwidth()
-        packed_bits = self.get_instream_width()
-        packed_hls_type = "ap_uint<%d>" % packed_bits
-        elem_hls_type = dtype.get_hls_datatype_str()
         npy_type = "float"
         npy_in = "%s/input_0.npy" % code_gen_dir
         self.code_gen_dict["$READNPYDATA$"] = []
-        # note: the innermost dim is reversed for the input
+        # stream type deduced from in0_V declaration
         self.code_gen_dict["$READNPYDATA$"].append(
-            'npy2apintstream<%s, %s, %d, %s>("%s", in0_%s, false);'
-            % (
-                packed_hls_type,
-                elem_hls_type,
-                elem_bits,
-                npy_type,
-                npy_in,
-                self.hls_sname(),
-            )
+            'npy2tensorstream<%s>("%s", in0_V);' % (npy_type, npy_in)
         )
 
         mem_mode = self.get_nodeattr("mem_mode")
-        if mem_mode == "internal_decoupled" or mem_mode == "external":
-            wdt = self.get_weight_datatype()
-            elem_bits = wdt.bitwidth()
-            packed_bits = self.get_weightstream_width()
-            packed_hls_type = "ap_uint<%d>" % packed_bits
-            elem_hls_type = wdt.get_hls_datatype_str()
-            npy_type = "float"
-            npy_in = "%s/weights.npy" % code_gen_dir
-
+        if mem_mode in ["internal_decoupled", "external", "external_mem", "dynamic"]:
+            npy_in = "%s/input_1.npy" % code_gen_dir
+            num_reps = int(np.prod(self.get_nodeattr("numInputVectors")))
+            # stream type deduced from in1_V declaration
             self.code_gen_dict["$READNPYDATA$"].append(
-                'npy2apintstream<%s, %s, %d, %s>("%s", weights_%s, false, numReps);'
-                % (
-                    packed_hls_type,
-                    elem_hls_type,
-                    elem_bits,
-                    npy_type,
-                    npy_in,
-                    self.hls_sname(),
-                )
+                "for(unsigned rep = 0; rep < %d; rep++) "
+                'npy2tensorstream<%s>("%s", in1_V);' % (num_reps, npy_type, npy_in)
             )
 
     def strm_decl(self):
         mem_mode = self.get_nodeattr("mem_mode")
+        simd = self.get_nodeattr("SIMD")
+        pe = self.get_nodeattr("PE")
         self.code_gen_dict["$STREAMDECLARATIONS$"] = []
+
+        idtype = self.get_input_datatype(0)
+        i_elem = hls_datatype_str(idtype)
+        # 2-D tensor: tensor<TI, MMV=1, SIMD>
         self.code_gen_dict["$STREAMDECLARATIONS$"].append(
-            'hls::stream<ap_uint<{}>> in0_{} ("in0_{}");'.format(
-                self.get_instream_width(), self.hls_sname(), self.hls_sname()
-            )
-        )
-        self.code_gen_dict["$STREAMDECLARATIONS$"].append(
-            'hls::stream<ap_uint<{}>> out_{} ("out_{}");'.format(
-                self.get_outstream_width(), self.hls_sname(), self.hls_sname()
-            )
+            'hls::stream<tensor<{},1,{}>> in0_V ("in0_V");'.format(i_elem, simd)
         )
 
-        if mem_mode == "internal_decoupled" or mem_mode == "external":
+        odtype = self.get_output_datatype()
+        o_elem = hls_datatype_str(odtype)
+        # 2-D tensor: tensor<TO, MMV=1, PE>
+        self.code_gen_dict["$STREAMDECLARATIONS$"].append(
+            'hls::stream<tensor<{},1,{}>> out0_V ("out0_V");'.format(o_elem, pe)
+        )
+        self.code_gen_dict["$STREAMDECLARATIONS$"].append(
+            'hls::stream<tensor<{},1,{}>> strm0 ("strm0");'.format(o_elem, pe)
+        )
+
+        if mem_mode in ["internal_decoupled", "external", "external_mem", "dynamic"]:
+            wdt = self.get_input_datatype(1)
+            w_elem = hls_datatype_str(wdt)
+            # 2-D tensor: tensor<TW, PE, SIMD>
             self.code_gen_dict["$STREAMDECLARATIONS$"].append(
-                'hls::stream<ap_uint<{}>> weights_{} ("weights_{}");'.format(
-                    self.get_weightstream_width(), self.hls_sname(), self.hls_sname()
-                )
+                'hls::stream<tensor<{},{},{}>> in1_V ("in1_V");'.format(w_elem, pe, simd)
             )
 
     def docompute(self):
@@ -295,42 +254,23 @@ class MVAU_hls(MVAU, HLSBackend):
             "lut": "ap_resource_lut()",
             "dsp": "ap_resource_dsp()",
         }
-        tmpl_args = self.get_template_param_values()
         if self.calc_tmem() == 0:
-            odtype_hls_str = self.get_output_datatype().get_hls_datatype_str()
+            odtype_hls_str = hls_datatype_str(self.get_output_datatype())
             threshs = "PassThroughActivation<%s>()" % odtype_hls_str
         else:
             threshs = "threshs"
         if mem_mode == "internal_embedded":
             self.code_gen_dict["$DOCOMPUTE$"] = [
-                """Matrix_Vector_Activate_Batch<MW1, MH1, SIMD1, PE1, 1, {}, {}, {}>
-                (in0_{}, out_{}, weights, {}, numReps, {});""".format(
-                    tmpl_args["TSrcI"],
-                    tmpl_args["TDstI"],
-                    tmpl_args["TWeightI"],
-                    self.hls_sname(),
-                    self.hls_sname(),
+                """Matrix_Vector_Activate_Batch<MW1, MH1, SIMD1, PE1>
+                (in0_V, out0_V, weights, {}, {});""".format(
                     threshs,
                     map_to_hls_mult_style[self.get_nodeattr("resType")],
                 )
             ]
-        elif mem_mode == "internal_decoupled" or mem_mode == "external":
-            wdt = self.get_weight_datatype()
-            if wdt == DataType["BIPOLAR"]:
-                export_wdt = DataType["BINARY"]
-            else:
-                export_wdt = wdt
-            wdtype_hls_str = export_wdt.get_hls_datatype_str()
+        elif mem_mode in ["internal_decoupled", "external", "external_mem", "dynamic"]:
             self.code_gen_dict["$DOCOMPUTE$"] = [
-                """Matrix_Vector_Activate_Stream_Batch<MW1, MH1, SIMD1, PE1, {}, {}, {}, {} >
-                (in0_{}, out_{}, weights_{}, {}, numReps, {});""".format(
-                    tmpl_args["TSrcI"],
-                    tmpl_args["TDstI"],
-                    tmpl_args["TWeightI"],
-                    wdtype_hls_str,
-                    self.hls_sname(),
-                    self.hls_sname(),
-                    self.hls_sname(),
+                """Matrix_Vector_Activate_Stream_Batch<MW1, MH1, SIMD1, PE1>
+                (in0_V, out0_V, in1_V, {}, {});""".format(
                     threshs,
                     map_to_hls_mult_style[self.get_nodeattr("resType")],
                 )
@@ -344,31 +284,14 @@ class MVAU_hls(MVAU, HLSBackend):
 
     def dataoutstrm(self):
         code_gen_dir = self.get_nodeattr("code_gen_dir_cppsim")
-        dtype = self.get_output_datatype()
-        if dtype == DataType["BIPOLAR"]:
-            # use binary for bipolar storage
-            dtype = DataType["BINARY"]
-        elem_bits = dtype.bitwidth()
-        packed_bits = self.get_outstream_width()
-        packed_hls_type = "ap_uint<%d>" % packed_bits
-        elem_hls_type = dtype.get_hls_datatype_str()
         npy_type = "float"
-        npy_out = "%s/output.npy" % code_gen_dir
+        npy_out = "%s/output_0.npy" % code_gen_dir
         shape = self.get_folded_output_shape()
         shape_cpp_str = str(shape).replace("(", "{").replace(")", "}")
 
-        # note: the innermost dim is not reversed for the output
+        # stream type deduced from strm0 declaration
         self.code_gen_dict["$DATAOUTSTREAM$"] = [
-            'apintstream2npy<%s, %s, %d, %s>(out_%s, %s, "%s", false);'
-            % (
-                packed_hls_type,
-                elem_hls_type,
-                elem_bits,
-                npy_type,
-                self.hls_sname(),
-                shape_cpp_str,
-                npy_out,
-            )
+            'tensorstream2npy<%s>(strm0, %s, "%s");' % (npy_type, shape_cpp_str, npy_out)
         ]
 
     def save_as_npy(self):
@@ -376,35 +299,30 @@ class MVAU_hls(MVAU, HLSBackend):
 
     def blackboxfunction(self):
         mem_mode = self.get_nodeattr("mem_mode")
+        simd = self.get_nodeattr("SIMD")
+        pe = self.get_nodeattr("PE")
+        idtype = self.get_input_datatype(0)
+        i_elem = hls_datatype_str(idtype)
+        odtype = self.get_output_datatype()
+        o_elem = hls_datatype_str(odtype)
+
         if mem_mode == "internal_embedded":
             self.code_gen_dict["$BLACKBOXFUNCTION$"] = [
-                """void {}(hls::stream<ap_uint<{}>> &in0_{},
-                    hls::stream<ap_uint<{}>> &out_{}
-                    )""".format(
-                    self.onnx_node.name,
-                    self.get_instream_width(),
-                    self.hls_sname(),
-                    self.get_outstream_width(),
-                    self.hls_sname(),
+                "void {}(hls::stream<tensor<{},1,{}>> &in0_V, "
+                "hls::stream<tensor<{},1,{}>> &out0_V)".format(
+                    self.onnx_node.name, i_elem, simd, o_elem, pe
                 )
             ]
-        elif mem_mode == "internal_decoupled" or mem_mode == "external":
+        elif mem_mode in ["internal_decoupled", "external", "external_mem", "dynamic"]:
+            wdt = self.get_input_datatype(1)
+            w_elem = hls_datatype_str(wdt)
             self.code_gen_dict["$BLACKBOXFUNCTION$"] = [
-                """void {}(
-                    hls::stream<ap_uint<{}>> &in0_{},
-                    hls::stream<ap_uint<{}>> &weights_{},
-                    hls::stream<ap_uint<{}>> &out_{}
-                    )""".format(
-                    self.onnx_node.name,
-                    self.get_instream_width(),
-                    self.hls_sname(),
-                    self.get_weightstream_width(),
-                    self.hls_sname(),
-                    self.get_outstream_width(),
-                    self.hls_sname(),
+                "void {}(hls::stream<tensor<{},1,{}>> &in0_V, "
+                "hls::stream<tensor<{},{},{}>> &in1_V, "
+                "hls::stream<tensor<{},1,{}>> &out0_V)".format(
+                    self.onnx_node.name, i_elem, simd, w_elem, pe, simd, o_elem, pe
                 )
             ]
-
         else:
             raise Exception(
                 """Please set mem_mode to "internal_embedded" or "internal_decoupled",
@@ -414,25 +332,22 @@ class MVAU_hls(MVAU, HLSBackend):
     def pragmas(self):
         mem_mode = self.get_nodeattr("mem_mode")
         ram_style_thresholds = self.get_nodeattr("ram_style_thresholds")
-        self.code_gen_dict["$PRAGMAS$"] = [
-            "#pragma HLS INTERFACE axis port=in0_" + self.hls_sname()
-        ]
-        self.code_gen_dict["$PRAGMAS$"].append(
-            "#pragma HLS INTERFACE axis port=out_" + self.hls_sname()
-        )
+        self.code_gen_dict["$PRAGMAS$"] = ["#pragma HLS INTERFACE axis port=in0_V"]
+        self.code_gen_dict["$PRAGMAS$"].append("#pragma HLS INTERFACE axis port=out0_V")
         self.code_gen_dict["$PRAGMAS$"].append("#pragma HLS INTERFACE ap_ctrl_none port=return")
+        self.code_gen_dict["$PRAGMAS$"].append("#pragma HLS DATAFLOW disable_start_propagation")
 
         if mem_mode == "internal_embedded":
-            self.code_gen_dict["$PRAGMAS$"].append('#include "params.h"')
-            # the weight tensor is ap_uint<simd*prec> [PE][WMEM]
-            # partition for parallel access along the PE dimension (dim 1)
+            # weights is TW weights[WMEM][PE][SIMD]: one ROM per PE (dim 2),
+            # each WMEM deep with SIMD elements packed per word (dim 3)
             self.code_gen_dict["$PRAGMAS$"].append(
-                ("#pragma HLS ARRAY_PARTITION variable=weights.m_weights " "complete dim=1")
+                "#pragma HLS ARRAY_RESHAPE variable=weights complete dim=3"
             )
-        elif mem_mode == "internal_decoupled" or mem_mode == "external":
             self.code_gen_dict["$PRAGMAS$"].append(
-                "#pragma HLS INTERFACE axis port=weights_" + self.hls_sname()
+                "#pragma HLS ARRAY_PARTITION variable=weights complete dim=2"
             )
+        elif mem_mode in ["internal_decoupled", "external", "external_mem", "dynamic"]:
+            self.code_gen_dict["$PRAGMAS$"].append("#pragma HLS INTERFACE axis port=in1_V")
 
         else:
             raise Exception(
@@ -470,10 +385,13 @@ class MVAU_hls(MVAU, HLSBackend):
         # base class impl (max of inp/out stream widths)
         max_of_io = super().get_ap_int_max_w()
         # internal_decoupled mode weight stream
-        weightstream = self.get_weightstream_width()
-        # single PE weight entry
-        weight_bits = self.get_weight_datatype().bitwidth()
+        weightstream = self.get_instream_width(1)
         simd = self.get_nodeattr("SIMD")
+        mem_mode = self.get_nodeattr("mem_mode")
+        if mem_mode == "dynamic":
+            weightstream = weightstream * simd
+        # single PE weight entry
+        weight_bits = self.get_input_datatype(1).bitwidth()
         single_pe_w = simd * weight_bits
         return max([weightstream, max_of_io, single_pe_w])
 
@@ -496,33 +414,32 @@ class MVAU_hls(MVAU, HLSBackend):
             )
 
         # create a npy file fore each input of the node (in_ind is input index)
-        in_ind = 0
-        for inputs in node.input:
+        for in_ind, inputs in enumerate(node.input):
             # it is assumed that the first input of the node is the data input
             # the second input are the weights
-            # the third input are the thresholds
+            assert (
+                str(context[inputs].dtype) == "float32"
+            ), """Input datatype is
+            not float32 as expected."""
+
             if in_ind == 0:
-                assert (
-                    str(context[inputs].dtype) == "float32"
-                ), """Input datatype is
-                not float32 as expected."""
-                expected_inp_shape = self.get_folded_input_shape()
+                expected_inp_shape = self.get_folded_input_shape(in_ind)
+
                 reshaped_input = context[inputs].reshape(expected_inp_shape)
-                if self.get_input_datatype() == DataType["BIPOLAR"]:
-                    # store bipolar activations as binary
-                    reshaped_input = (reshaped_input + 1) / 2
-                    export_idt = DataType["BINARY"]
-                else:
-                    export_idt = self.get_input_datatype()
+                export_idt = self.get_input_datatype(0)
                 # make copy before saving the array
                 reshaped_input = reshaped_input.copy()
                 np.save(
-                    os.path.join(code_gen_dir, "input_{}.npy".format(in_ind)),
+                    os.path.join(code_gen_dir, "input_0.npy"),
                     reshaped_input,
                 )
-            elif in_ind > 2:
-                raise Exception("Unexpected input found for MatrixVectorActivation")
-            in_ind += 1
+
+            if in_ind == 1:
+                if mem_mode in ["dynamic", "external", "internal_decoupled", "external_mem"]:
+                    reshaped_input = context[inputs].reshape(-1, context[inputs].shape[-1])
+                    self.make_weight_file(
+                        reshaped_input, "decoupled_npy", "{}/input_1.npy".format(code_gen_dir)
+                    )
 
         if mode == "cppsim":
             # execute the precompiled model
@@ -539,31 +456,40 @@ class MVAU_hls(MVAU, HLSBackend):
             ), "cppsim did not produce expected output shape"
         elif mode == "rtlsim":
             sim = self.get_rtlsim()
-            nbits = self.get_instream_width()
+            nbits = self.get_instream_width(0)
             inp = npy_to_rtlsim_input("{}/input_0.npy".format(code_gen_dir), export_idt, nbits)
             self.reset_rtlsim(sim)
-            self.toggle_clk(sim)
-            if mem_mode == "external" or mem_mode == "internal_decoupled":
-                wnbits = self.get_weightstream_width()
-                export_wdt = self.get_weight_datatype()
-                # we have converted bipolar weights to binary for export,
-                # so use it as such for weight generation
-                if self.get_weight_datatype() == DataType["BIPOLAR"]:
+
+            if mem_mode in ["external", "internal_decoupled", "external_mem", "dynamic"]:
+                wnbits = self.get_instream_width(1)
+                if mem_mode == "dynamic":
+                    wnbits = wnbits * self.get_nodeattr("SIMD")
+                export_wdt = self.get_input_datatype(1)
+                # make_weight_file already converts bipolar weights to binary encoding,
+                # so use BINARY as the export dtype for weight packing
+                if export_wdt == DataType["BIPOLAR"]:
                     export_wdt = DataType["BINARY"]
-                wei = npy_to_rtlsim_input("{}/weights.npy".format(code_gen_dir), export_wdt, wnbits)
+
+                wei = npy_to_rtlsim_input("{}/input_1.npy".format(code_gen_dir), export_wdt, wnbits)
                 num_w_reps = np.prod(self.get_nodeattr("numInputVectors"))
+
                 io_dict = {
-                    "inputs": {"in0": inp, "weights": wei * num_w_reps},
-                    "outputs": {"out": []},
+                    "inputs": {"in0": inp, "in1": wei * num_w_reps},
+                    "outputs": {"out0": []},
                 }
-                self.rtlsim_multi_io(sim, io_dict)
-                output = io_dict["outputs"]["out"]
             else:
-                output = self.rtlsim(sim, inp)
+                io_dict = {
+                    "inputs": {"in0": inp},
+                    "outputs": {"out0": []},
+                }
+
+            self.rtlsim_multi_io(sim, io_dict)
+            super().close_rtlsim(sim)
+            output = io_dict["outputs"]["out0"]
             odt = self.get_output_datatype()
             target_bits = odt.bitwidth()
             packed_bits = self.get_outstream_width()
-            out_npy_path = "{}/output.npy".format(code_gen_dir)
+            out_npy_path = "{}/output_0.npy".format(code_gen_dir)
             out_shape = self.get_folded_output_shape()
             rtlsim_output_to_npy(output, out_npy_path, odt, out_shape, packed_bits, target_bits)
 
@@ -580,11 +506,73 @@ class MVAU_hls(MVAU, HLSBackend):
                 )
             )
 
+    def minimize_weight_bit_width(self, model, datatype_only=False):
+        """Minimize weight and threshold datatypes, with HLS-specific adjustments.
+
+        The HLS implementation uses the threshold datatype for comparisons.
+        When the threshold datatype is narrower than the accumulator datatype,
+        accumulator values get truncated, which can cause incorrect results.
+        To prevent this, ensure threshold datatype is at least as wide as
+        accumulator datatype.
+
+        Parameters
+        ----------
+        datatype_only : bool
+            If True, skip value-based minimization. See base class.
+        """
+        wdt = super().minimize_weight_bit_width(model, datatype_only=datatype_only)
+
+        # Minimize threshold datatype if node has thresholds (noActivation=0)
+        if self.get_nodeattr("noActivation") == 0 and len(self.onnx_node.input) > 2:
+            thresholds = model.get_initializer(self.onnx_node.input[2])
+            acc_dt = self.get_accumulator_datatype()
+            current_tdt = model.get_tensor_datatype(self.onnx_node.input[2])
+
+            # Only minimize if accumulator and thresholds are integer
+            if acc_dt.is_integer() and current_tdt.is_integer():
+                if datatype_only:
+                    tdt = current_tdt
+                else:
+                    # Use double precision for intermediate calculations to prevent overflow
+                    min_threshold = np.float64(thresholds.min())
+                    max_threshold = np.float64(thresholds.max())
+                    # Check if accumulator datatype is signed
+                    acc_is_signed = acc_dt.signed()
+                    if min_threshold < 0:
+                        if abs(min_threshold) > max_threshold:
+                            tdt = DataType.get_smallest_possible(min_threshold)
+                        else:
+                            tdt = DataType.get_smallest_possible(-max_threshold - 1)
+                    else:
+                        # If accumulator is signed,
+                        # use signed threshold datatype even if thresholds are positive
+                        if acc_is_signed:
+                            tdt = DataType.get_smallest_possible(-max_threshold - 1)
+                        else:
+                            tdt = DataType.get_smallest_possible(max_threshold)
+
+                # HLS-specific: ensure threshold datatype is at least as wide as
+                # accumulator datatype to prevent truncation during comparison
+                if tdt.bitwidth() < acc_dt.bitwidth():
+                    tdt = acc_dt
+
+                # Verify thresholds can be expressed with the chosen type
+                threshold_tensor = self.get_hw_compatible_threshold_tensor(thresholds)
+                assert np.vectorize(tdt.allowed)(
+                    threshold_tensor
+                ).all(), "Thresholds can't be expressed with type %s" % str(tdt)
+
+                # Update threshold datatype
+                model.set_tensor_datatype(self.onnx_node.input[2], tdt)
+
+        return wdt
+
     def instantiate_ip(self, cmd):
         # instantiate the HLS IP
         vlnv = self.get_nodeattr("ip_vlnv")
         node_name = self.onnx_node.name
-        if self.get_nodeattr("mem_mode") == "internal_decoupled":
+        mem_mode = self.get_nodeattr("mem_mode")
+        if mem_mode in ["internal_decoupled", "external_mem", "dynamic"]:
             cmd.append("create_bd_cell -type ip -vlnv %s /%s/%s" % (vlnv, node_name, node_name))
         else:
             cmd.append("create_bd_cell -type ip -vlnv %s %s" % (vlnv, node_name))

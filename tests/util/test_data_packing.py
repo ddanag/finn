@@ -30,21 +30,28 @@ import pytest
 
 import numpy as np
 import os
-import shutil
 import subprocess
 from qonnx.core.datatype import DataType
 from qonnx.util.basic import gen_finn_dt_tensor
 
-from finn.util.basic import make_build_dir
-from finn.util.data_packing import npy_to_rtlsim_input, numpy_to_hls_code
+from finn.util.basic import make_build_dir, robust_rmtree
+from finn.util.data_packing import (
+    finnpy_to_packed_bytearray,
+    hls_datatype_str,
+    npy_to_rtlsim_input,
+    numpy_to_hls_code,
+    packed_bytearray_to_finnpy,
+)
 
 
 @pytest.mark.util
 @pytest.mark.parametrize(
     "dtype",
     [
+        DataType["BIPOLAR"],
         DataType["BINARY"],
         DataType["INT2"],
+        DataType["UINT8"],
         DataType["INT32"],
         DataType["FIXED<9,6>"],
         DataType["FLOAT32"],
@@ -52,73 +59,48 @@ from finn.util.data_packing import npy_to_rtlsim_input, numpy_to_hls_code
 )
 @pytest.mark.parametrize("test_shape", [(1, 2, 4), (1, 1, 64), (2, 64)])
 @pytest.mark.vivado
-def test_npy2apintstream(test_shape, dtype):
-    ndarray = gen_finn_dt_tensor(dtype, test_shape)
-    test_dir = make_build_dir(prefix="test_npy2apintstream_")
+def test_npy2tensorstream(test_shape, dtype):
+    # round trip npy -> hls::stream<tensor<T, N>> -> npy, N = innermost dim
+    ndarray = gen_finn_dt_tensor(dtype, test_shape).astype(np.float32)
+    test_dir = make_build_dir(prefix="test_npy2tensorstream_")
     shape = ndarray.shape
-    elem_bits = dtype.bitwidth()
-    packed_bits = shape[-1] * elem_bits
-    packed_hls_type = "ap_uint<%d>" % packed_bits
-    elem_hls_type = dtype.get_hls_datatype_str()
+    elem_hls_type = hls_datatype_str(dtype)
     npy_in = test_dir + "/in.npy"
     npy_out = test_dir + "/out.npy"
-    # restrict the np datatypes we can handle
-    npyt_to_ct = {
-        "float32": "float",
-        "float64": "double",
-        "int8": "int8_t",
-        "int32": "int32_t",
-        "int64": "int64_t",
-        "uint8": "uint8_t",
-        "uint32": "uint32_t",
-        "uint64": "uint64_t",
-    }
-    npy_type = npyt_to_ct[str(ndarray.dtype)]
     shape_cpp_str = str(shape).replace("(", "{").replace(")", "}")
     test_app_string = []
-    test_app_string += ["#include <cstddef>"]
     test_app_string += ["#define AP_INT_MAX_W 4096"]
-    test_app_string += ['#include "ap_int.h"']
-    test_app_string += ['#include "stdint.h"']
     test_app_string += ['#include "hls_stream.h"']
-    test_app_string += ['#include "cnpy.h"']
-    test_app_string += ['#include "npy2apintstream.hpp"']
+    test_app_string += ['#include "tensor.hpp"']
+    test_app_string += ['#include "npy2tensorstream.hpp"']
     test_app_string += ["int main(int argc, char *argv[]) {"]
-    test_app_string += ["hls::stream<%s> teststream;" % packed_hls_type]
-    test_app_string += [
-        'npy2apintstream<%s, %s, %d, %s>("%s", teststream);'
-        % (packed_hls_type, elem_hls_type, elem_bits, npy_type, npy_in)
-    ]
-    test_app_string += [
-        'apintstream2npy<%s, %s, %d, %s>(teststream, %s, "%s");'
-        % (packed_hls_type, elem_hls_type, elem_bits, npy_type, shape_cpp_str, npy_out)
-    ]
+    test_app_string += ["hls::stream<tensor<%s, %d>> teststream;" % (elem_hls_type, shape[-1])]
+    test_app_string += ['npy2tensorstream<float>("%s", teststream);' % npy_in]
+    test_app_string += ['tensorstream2npy<float>(teststream, %s, "%s");' % (shape_cpp_str, npy_out)]
     test_app_string += ["return 0;"]
     test_app_string += ["}"]
     with open(test_dir + "/test.cpp", "w") as f:
         f.write("\n".join(test_app_string))
     cmd_compile = """
-g++ -o test_npy2apintstream test.cpp $FINN_ROOT/deps/cnpy/cnpy.cpp \
--I$FINN_ROOT/deps/cnpy/ -I{}/include -I$FINN_ROOT/src/finn/qnn-data/cpp \
---std=c++11 -lz""".format(
-        os.environ["HLS_PATH"]
+g++ -o test_npy2tensorstream test.cpp $FINN_ROOT/src/finn/qnn-data/cpp/cnpy.cpp \
+-I{}/include -I{}/include -I$FINN_ROOT/src/finn/qnn-data/cpp \
+-I$FINN_ROOT/deps/finn-hlslib \
+--std=c++17 -lz""".format(
+        os.environ["HLS_PATH"], os.environ["VITIS_PATH"]
     )
     with open(test_dir + "/compile.sh", "w") as f:
         f.write(cmd_compile)
-    compile = subprocess.Popen(["sh", "compile.sh"], stdout=subprocess.PIPE, cwd=test_dir)
-    (stdout, stderr) = compile.communicate()
-    # make copy before saving the array
-    ndarray = ndarray.copy()
+    subprocess.check_call(["sh", "compile.sh"], cwd=test_dir)
     np.save(npy_in, ndarray)
-    execute = subprocess.Popen("./test_npy2apintstream", stdout=subprocess.PIPE, cwd=test_dir)
-    (stdout, stderr) = execute.communicate()
+    subprocess.check_call(["./test_npy2tensorstream"], cwd=test_dir)
     produced = np.load(npy_out)
-    success = (produced == ndarray).all()
-    # only delete generated code if test has passed
-    # useful for debug otherwise
-    if success:
-        shutil.rmtree(test_dir)
-    assert success
+    if dtype == DataType["BIPOLAR"]:
+        # Bipolar reads {-1, +1} but writes back its raw bit {0, 1}
+        expected = (ndarray + 1) / 2
+    else:
+        expected = ndarray
+    assert (produced == expected).all()
+    robust_rmtree(test_dir)
 
 
 @pytest.mark.util
@@ -180,3 +162,45 @@ def test_npy_to_rtlsim_input(dtype):
 
     assert all([(x >> dtype.bitwidth()) == 0 for x in output_fast]), "extraneous bits detected"
     assert np.all(output_fast == output_slow_split), "different behavior of packing modes detected"
+
+
+@pytest.mark.util
+@pytest.mark.parametrize("simd", [1, 2, 4, 8])
+@pytest.mark.parametrize("reverse_inner", [False, True])
+@pytest.mark.parametrize("reverse_endian", [False, True])
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        DataType["BINARY"],
+        DataType["BIPOLAR"],
+        DataType["TERNARY"],
+        DataType["UINT2"],
+        DataType["UINT3"],
+        DataType["INT7"],
+        DataType["INT8"],
+        DataType["INT22"],
+        DataType["INT32"],
+        DataType["UINT7"],
+        DataType["UINT8"],
+        DataType["UINT15"],
+        DataType["UINT32"],
+        DataType["UINT63"],
+        DataType["FIXED<7,4>"],
+        DataType["FIXED<9,6>"],
+        DataType["FIXED<31,23>"],
+        DataType["FLOAT32"],
+    ],
+)
+def test_driver_pack_unpack(dtype, reverse_inner, reverse_endian, simd):
+    folded_shape = (10, 8 // simd, simd)  # N H W FOLD SIMD
+    input = gen_finn_dt_tensor(dtype, folded_shape)
+    input_packed = finnpy_to_packed_bytearray(input, dtype, reverse_inner, reverse_endian)
+    input_unpacked = packed_bytearray_to_finnpy(
+        np.ascontiguousarray(input_packed), dtype, folded_shape, reverse_inner, reverse_endian
+    )
+
+    assert input_unpacked.dtype == np.float32
+    # Check shape
+    assert input.shape == input_unpacked.shape
+    # Check values
+    assert np.all(input == input_unpacked)

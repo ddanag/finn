@@ -27,12 +27,20 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+import functools
+
+# Inspect information on Python objects like modules
+import inspect
 import numpy as np
 import warnings
 from qonnx.custom_op.registry import getCustomOp
 from qonnx.transformation.base import Transformation
 from qonnx.transformation.general import GiveUniqueNodeNames
 
+# Import the elementwise binary operation module to extract names of all
+# specializations (which require PE parallelism to be configured)
+import finn.custom_op.fpgadataflow.hls.elementwise_binary_hls as elementwise_binary_hls
+import finn.custom_op.fpgadataflow.rtl.elementwise_binary_rtl as elementwise_binary_rtl
 from finn.analysis.fpgadataflow.dataflow_performance import dataflow_performance
 from finn.transformation.fpgadataflow.annotate_cycles import AnnotateCycles
 from finn.util.fpgadataflow import is_hls_node, is_rtl_node
@@ -42,6 +50,30 @@ def divisors(num):
     for x in range(1, num + 1):
         if (num % x) == 0:
             yield x
+
+
+def common_divisors(numbers):
+    separate_divisors = []
+    for num in numbers:
+        individual_divisors = list(divisors(num))
+        separate_divisors.append(individual_divisors)
+
+    # cast back to Python ints: np.intersect1d yields numpy ints, which
+    # set_nodeattr rejects for int attributes
+    return [int(x) for x in functools.reduce(np.intersect1d, separate_divisors)]
+
+
+# Find the op-type names for all HLS and RTL specializations of elementwise
+# binary operations
+ELEMENTWISE_BINARY_OPS = [
+    op_type
+    for op_type, cls in inspect.getmembers(elementwise_binary_hls, inspect.isclass)
+    if issubclass(cls, elementwise_binary_hls.ElementwiseBinaryOperation_hls)
+] + [
+    op_type
+    for op_type, cls in inspect.getmembers(elementwise_binary_rtl, inspect.isclass)
+    if issubclass(cls, elementwise_binary_rtl.ElementwiseBinary_rtl)
+]
 
 
 class SetFolding(Transformation):
@@ -70,8 +102,7 @@ class SetFolding(Transformation):
       (configurable in the SetFolding initializer, defaults to 36)
     * then increases PE until the target is met or max PE reached
 
-    When folding depthwise convolutions ("VVAU"/VectorVectorActivation)
-    or spatial reduction ops (Pool_Batch):
+    When folding depthwise convolutions ("VVAU"/VectorVectorActivation):
 
     * the producer of the node is expected to be a ConvolutionInputGenerator
       with depthwise=1, whose SIMD value will be set equal to the PE value of
@@ -79,6 +110,9 @@ class SetFolding(Transformation):
     * the VVAU also supports SIMD ("input window") parallelism next to
       PE ("channels"), but current ConvInpGen limitations require PE to be fully
       unfolded before SIMD is increased
+
+    The consolidated Pool node (Pool_hls) fuses input_gen + pooling internally,
+    so it only needs PE folding (like other PE-only ops) — no upstream SWG.
     """
 
     def __init__(self, target_cycles_per_frame=1000, mvau_wwidth_max=36, two_pass_relaxation=True):
@@ -100,29 +134,39 @@ class SetFolding(Transformation):
         graph = model.graph
         # these ops use PE parallelism, up to a max value of NumChannels
         pe_ops = [
-            "AddStreams_hls",
-            "ChannelwiseOp_hls",
             "DuplicateStreams_hls",
             "GlobalAccPool_hls",
+            "Pool_hls",
+            "PWPolyF_rtl",
+            "Requant_hls",
+            "Requant_rtl",
             "Thresholding_hls",
             "Thresholding_rtl",
+            *ELEMENTWISE_BINARY_OPS,
         ]
         # these ops use SIMD parallelism, up to a max value of NumChannels
-        # ConvolutionInputGenerator* has a special case when depthwise=1
+        # ConvolutionInputGenerator has a special case when depthwise=1
         # ConvolutionInputGenerator_rtl supports additional parallelism by
         # setting parallel_window=1 mode after maxing out SIMD
         simd_ops = [
-            "DownSampler_hls",
-            "FMPadding_hls",
+            "FMPadding_rtl",
             "FMPadding_Pixel_hls",
-            "ConvolutionInputGenerator_hls",
             "ConvolutionInputGenerator_rtl",
+            "StreamingSplit_hls",
+            "StreamingConcat_hls",
+            "LayerNorm_rtl",
+            "HWSoftmax_hls",
+            "HWSoftmax_rtl",
+            "Shuffle",
         ]
         # these ops are preceded by depthwise SWG and have special behavior,
         # as explained in the SetFolding docstring
-        depthwise_op_exceptions = ["VVAU_hls", "VVAU_rtl", "Pool_hls"]
+        depthwise_op_exceptions = ["VVAU_hls", "VVAU_rtl"]
         for node in graph.node:
-            if not (is_hls_node(node) or is_rtl_node(node)):
+            # Shuffle is still a generic layer here (it is decomposed into
+            # Inner/OuterShuffle stages by step_transpose_decomposition, which
+            # inherit its SIMD), so it has to be folded before specialization
+            if not (is_hls_node(node) or is_rtl_node(node) or node.op_type == "Shuffle"):
                 continue
             op_type = node.op_type
             node_inst = getCustomOp(node)
@@ -142,7 +186,7 @@ class SetFolding(Transformation):
                         # finish if target met
                         break
                     if (
-                        node_inst.get_weight_datatype().bitwidth() * node_inst.get_nodeattr("SIMD")
+                        node_inst.get_input_datatype(1).bitwidth() * node_inst.get_nodeattr("SIMD")
                         > self.mvau_wwidth_max
                     ):
                         # revert if we've gone above width threshold
@@ -151,7 +195,16 @@ class SetFolding(Transformation):
                 # increase PE until target met or reached max_pe
                 self.optimize_attribute_val(node_inst, max_pe, "PE")
             elif op_type in pe_ops:
-                max_pe = node_inst.get_nodeattr("NumChannels")
+                # Note: Keep original behavior for all custom-ops defining the
+                # NumChannels attribute as it is
+                try:
+                    max_pe = node_inst.get_nodeattr("NumChannels")
+                # Note: Some of the recent additions do not define the
+                # NumChannels attribute
+                except AttributeError:
+                    # We can extract the channels from the normal, i.e., not
+                    # folded, shape of the input in these cases
+                    max_pe = node_inst.get_normal_input_shape()[-1]
                 self.optimize_attribute_val(node_inst, max_pe, "PE")
             elif op_type == "LabelSelect_hls":
                 max_pe = node_inst.get_nodeattr("Labels")
@@ -178,6 +231,32 @@ class SetFolding(Transformation):
                 if swu_node.op_type.startswith("ConvolutionInputGenerator"):
                     swu_node_inst = getCustomOp(swu_node)
                     swu_node_inst.set_nodeattr("SIMD", pe)
+                    # The depthwise SWU replays its buffered window once per channel
+                    # fold, so it can be slower than the VVAU/Pool it feeds (e.g. a
+                    # global pooling window over the whole feature map). Keep raising
+                    # the shared parallelism until the SWU meets the target as well.
+                    if swu_node_inst.get_exp_cycles() >= self.target_cycles_per_frame:
+                        for val in divisors(max_pe):
+                            if val <= pe:
+                                continue
+                            pe = val
+                            node_inst.set_nodeattr("PE", pe)
+                            swu_node_inst.set_nodeattr("SIMD", pe)
+                            if swu_node_inst.get_exp_cycles() < self.target_cycles_per_frame:
+                                break
+                        else:
+                            warnings.warn(
+                                "Node %s did not meet the target cycles. SIMD was finalized "
+                                "to %d (bound to PE of %s). Estimated: %d (cyc/frame), "
+                                "Target: %d (cyc/frame)."
+                                % (
+                                    swu_node.name,
+                                    pe,
+                                    node.name,
+                                    swu_node_inst.get_exp_cycles(),
+                                    self.target_cycles_per_frame,
+                                )
+                            )
                     # enable parallel_window mode of RTL SWG if needed
                     if swu_node.op_type == "ConvolutionInputGenerator_rtl":
                         if op_type.startswith("VVAU") and node_inst.get_nodeattr("SIMD") > 1:
@@ -185,13 +264,8 @@ class SetFolding(Transformation):
                         else:
                             swu_node_inst.set_nodeattr("parallel_window", 0)
                 else:
-                    if op_type in ["VVAU_hls", "VVAU_rtl"]:
-                        ksize = np.prod(node_inst.get_nodeattr("Kernel"))
-                    elif op_type == "Pool_hls":
-                        ksize = node_inst.get_nodeattr("KernelSize")
-                    else:
-                        raise Exception("Undefined edge case for %s" % op_type)
-                    if ksize != 1:  # pointwise vvau/pool lack a SWU
+                    ksize = np.prod(node_inst.get_nodeattr("Kernel"))
+                    if ksize != 1:  # pointwise vvau lacks a SWU
                         raise Exception("Expected SWU on DW op input, found " + swu_node.op_type)
             elif op_type in simd_ops:
                 if op_type.startswith("ConvolutionInputGenerator"):
@@ -214,6 +288,41 @@ class SetFolding(Transformation):
                     else:
                         # depthwise SWGs are handled separately
                         continue
+                elif op_type == "StreamingConcat_hls" or op_type == "StreamingSplit_hls":
+                    node_inst.set_nodeattr("SIMD", 1)
+                    channels_per_stream = node_inst.get_nodeattr("ChannelsPerStream")
+                    for simd_val in common_divisors(channels_per_stream):
+                        node_inst.set_nodeattr("SIMD", simd_val)
+                        cyc = node_inst.get_exp_cycles()
+                        if cyc < self.target_cycles_per_frame:
+                            break
+                elif op_type == "Shuffle":
+                    # SIMD must divide the innermost dimension of the input (for the
+                    # decomposition) and of the output (InnerShuffle folding);
+                    # values without a valid decomposition estimate 0 cycles
+                    node_inst.set_nodeattr("SIMD", 1)
+                    in_dim = node_inst.get_normal_input_shape()[-1]
+                    out_dim = node_inst.get_normal_output_shape()[-1]
+                    for simd_val in common_divisors([in_dim, out_dim]):
+                        prev_simd = node_inst.get_nodeattr("SIMD")
+                        node_inst.set_nodeattr("SIMD", simd_val)
+                        cyc = node_inst.get_exp_cycles()
+                        if cyc == 0 and simd_val > 1:
+                            node_inst.set_nodeattr("SIMD", prev_simd)
+                            continue
+                        if cyc < self.target_cycles_per_frame:
+                            break
+                elif op_type == "LayerNorm_rtl":
+                    node_inst.set_nodeattr("SIMD", 1)
+                    dim = int(node_inst.get_normal_input_shape()[-1])
+                    for simd_val in divisors(dim):
+                        if dim // simd_val > 12:
+                            node_inst.set_nodeattr("SIMD", simd_val)
+                            cyc = node_inst.get_exp_cycles()
+                            if cyc < self.target_cycles_per_frame:
+                                break
+                        else:
+                            break
                 else:
                     max_simd = node_inst.get_nodeattr("NumChannels")
                     self.optimize_attribute_val(node_inst, max_simd, "SIMD")

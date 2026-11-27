@@ -115,4 +115,12 @@ MANIFEST
 =======
 # downloaded dep repos
 /deps/
+<<<<<<< HEAD
+>>>>>>> upstream/main
+=======
+
+# benchmark test onnx models and npy files
+/tests/benchmark/models/*.onnx
+/tests/benchmark/models/*.zip
+/tests/benchmark/verification_io/*.npy
 >>>>>>> upstream/main

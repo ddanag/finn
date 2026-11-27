@@ -26,16 +26,13 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-import numpy as np
-import os
-
 from finn.custom_op.fpgadataflow.globalaccpool import GlobalAccPool
 from finn.custom_op.fpgadataflow.hlsbackend import HLSBackend
-from finn.util.data_packing import npy_to_rtlsim_input, rtlsim_output_to_npy
+from finn.util.data_packing import hls_datatype_str
 
 
 class GlobalAccPool_hls(GlobalAccPool, HLSBackend):
-    """Class that corresponds to finn-hlslib AccPool_Batch function."""
+    """Class that corresponds to finn-hlslib pool_global function."""
 
     def __init__(self, onnx_node, **kwargs):
         super().__init__(onnx_node, **kwargs)
@@ -64,113 +61,61 @@ class GlobalAccPool_hls(GlobalAccPool, HLSBackend):
             self.get_nodeattr("inputDataType")
             info_messages.append("All necessary attributes exist")
         except Exception:
-            info_messages.append("""The required GlobalAccPool_Batch attributes do not exist.""")
+            info_messages.append("""The required GlobalAccPool attributes do not exist.""")
 
         # verify that input data is 2D
         if len(self.get_nodeattr("numInputVectors")) != 3:
-            info_messages.append("""GlobalAccPool_Batch requires 2D data input.""")
+            info_messages.append("""GlobalAccPool requires 2D data input.""")
             raise Exception
 
         return info_messages
 
     def execute_node(self, context, graph):
-        mode = self.get_nodeattr("exec_mode")
-        node = self.onnx_node
-        exp_ishape = self.get_normal_input_shape()
-        exp_oshape = self.get_normal_output_shape()
-        folded_ishape = self.get_folded_input_shape()
-
-        if mode == "cppsim":
-            code_gen_dir = self.get_nodeattr("code_gen_dir_cppsim")
-        elif mode == "rtlsim":
-            code_gen_dir = self.get_nodeattr("code_gen_dir_ipgen")
-        else:
-            raise Exception(
-                """Invalid value for attribute exec_mode! Is currently set to: {}
-            has to be set to one of the following value ("cppsim", "rtlsim")""".format(
-                    mode
-                )
-            )
-
-        inp = context[node.input[0]]
-        assert str(inp.dtype) == "float32", "Input datatype is not float32"
-        assert inp.shape == exp_ishape, """Input shape doesn't match expected shape ."""
-        export_idt = self.get_input_datatype()
-        # reshape input into folded form
-        inp = inp.reshape(folded_ishape)
-        # make copy before saving array
-        reshaped_input = inp.copy()
-        np.save(os.path.join(code_gen_dir, "input_0.npy"), reshaped_input)
-
-        if mode == "cppsim":
-            # execute the precompiled model
-            super().exec_precompiled_singlenode_model()
-            # load output npy file
-            super().npy_to_dynamic_output(context)
-            assert (
-                context[node.output[0]].shape == exp_oshape
-            ), "cppsim \
-            did not produce expected output shape"
-        elif mode == "rtlsim":
-            sim = self.get_rtlsim()
-            nbits = self.get_instream_width()
-            rtlsim_inp = npy_to_rtlsim_input(
-                "{}/input_0.npy".format(code_gen_dir), export_idt, nbits
-            )
-            super().reset_rtlsim(sim)
-            super().toggle_clk(sim)
-            rtlsim_output = self.rtlsim(sim, rtlsim_inp)
-            odt = self.get_output_datatype()
-            target_bits = odt.bitwidth()
-            packed_bits = self.get_outstream_width()
-            out_npy_path = "{}/output.npy".format(code_gen_dir)
-            out_shape = self.get_folded_output_shape()
-            rtlsim_output_to_npy(
-                rtlsim_output, out_npy_path, odt, out_shape, packed_bits, target_bits
-            )
-            # load and reshape output
-            output = np.load(out_npy_path)
-            output = np.asarray([output], dtype=np.float32).reshape(*exp_oshape)
-            context[node.output[0]] = output
-        else:
-            raise Exception(
-                """Invalid value for attribute exec_mode! Is currently set to: {}
-            has to be set to one of the following value ("cppsim", "rtlsim")""".format(
-                    mode
-                )
-            )
-
-        assert (
-            context[node.output[0]].shape == exp_oshape
-        ), """Output shape doesn't match expected shape."""
+        HLSBackend.execute_node(self, context, graph)
 
     def global_includes(self):
-        self.code_gen_dict["$GLOBALS$"] = ['#include "maxpool.h"']
+        self.code_gen_dict["$GLOBALS$"] = ['#include "pool.hpp"']
 
     def defines(self, var):
-        self.code_gen_dict["$DEFINES$"] = []
-
-    def docompute(self):
-        self.code_gen_dict["$DOCOMPUTE$"] = [
-            """AccPool_Batch<{}, {}, {}, {}, {}> (in0_{}, out_{}, 1);""".format(
-                self.get_normal_input_shape()[1],
-                self.get_nodeattr("NumChannels"),
-                self.get_input_datatype().get_hls_datatype_str(),
-                self.get_nodeattr("PE"),
-                self.get_output_datatype().get_hls_datatype_str(),
-                self.hls_sname(),
-                self.hls_sname(),
-            )
+        pe = self.get_nodeattr("PE")
+        ch = self.get_nodeattr("NumChannels")
+        cf = ch // pe
+        ishape = self.get_normal_input_shape()
+        pixels = ishape[1] * ishape[2]
+        self.code_gen_dict["$DEFINES$"] = [
+            "static constexpr unsigned PE = {};".format(pe),
+            "static constexpr unsigned CF = {};".format(cf),
+            "static constexpr unsigned PIXELS = {};".format(pixels),
         ]
 
+    def docompute(self):
+        pe = self.get_nodeattr("PE")
+        odt = self.get_output_datatype()
+        o_tensor_dt = "tensor<%s, %d>" % (hls_datatype_str(odt), pe)
+        self.code_gen_dict["$DOCOMPUTE$"] = [
+            "pool_global<SumPool<%s>, CF, PIXELS>(in0_V, out0_V);" % (o_tensor_dt)
+        ]
+
+    def timeout_value(self):
+        """pool_global is function-pipelined and processes one input per call.
+        It needs CF * PIXELS calls before the first output, so the
+        default timeout of 1000 is insufficient for large configurations."""
+        ishape = self.get_normal_input_shape()
+        pixels = ishape[1] * ishape[2]
+        num_ch = self.get_nodeattr("NumChannels")
+        pe = self.get_nodeattr("PE")
+        total_inputs = (num_ch // pe) * pixels
+        self.code_gen_dict["$TIMEOUT_VALUE$"] = [str(total_inputs + 1000)]
+
+    def ipgen_extra_directives(self):
+        "Return a list of extra tcl directives for HLS synthesis."
+        return ["config_compile -pipeline_style flp"]
+
     def blackboxfunction(self):
+        pe = self.get_nodeattr("PE")
+        idt = hls_datatype_str(self.get_input_datatype())
+        odt = hls_datatype_str(self.get_output_datatype())
         self.code_gen_dict["$BLACKBOXFUNCTION$"] = [
-            """void {}(hls::stream<ap_uint<{}>> &in0_{},
-                hls::stream<ap_uint<{}>> &out_{})""".format(
-                self.onnx_node.name,
-                self.get_instream_width(),
-                self.hls_sname(),
-                self.get_outstream_width(),
-                self.hls_sname(),
-            )
+            "void {}(hls::stream<tensor<{}, {}>> &in0_V, "
+            "hls::stream<tensor<{}, {}>> &out0_V)".format(self.onnx_node.name, idt, pe, odt, pe)
         ]

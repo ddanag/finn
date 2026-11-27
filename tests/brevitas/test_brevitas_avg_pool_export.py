@@ -41,18 +41,18 @@ from qonnx.util.cleanup import cleanup as qonnx_cleanup
 
 import finn.core.onnx_exec as oxe
 from finn.transformation.qonnx.convert_qonnx_to_finn import ConvertQONNXtoFINN
-
-base_export_onnx_path = "test_brevitas_avg_pool_export.onnx"
+from finn.util.basic import make_build_dir
 
 
 @pytest.mark.brevitas_export
 @pytest.mark.parametrize("kernel_size", [2, 3])
 @pytest.mark.parametrize("stride", [1, 2])
-@pytest.mark.parametrize("signed", [True])  # TODO: Add unsigned test case
+@pytest.mark.parametrize("signed", [True, False])
 @pytest.mark.parametrize("bit_width", [2, 4])
 @pytest.mark.parametrize("input_bit_width", [4, 8, 16])
 @pytest.mark.parametrize("channels", [2, 4])
 @pytest.mark.parametrize("idim", [7, 8])
+@pytest.mark.parametrize("float_to_int_impl_type", ["FLOOR", "ROUND"])
 def test_brevitas_avg_pool_export(
     kernel_size,
     stride,
@@ -61,8 +61,10 @@ def test_brevitas_avg_pool_export(
     input_bit_width,
     channels,
     idim,
+    float_to_int_impl_type,
 ):
-    export_onnx_path = base_export_onnx_path.replace(".onnx", "test_QONNX.onnx")
+    build_dir = make_build_dir(prefix="test_brevitas_avg_pool_export")
+    export_onnx_path = os.path.join(build_dir, "test.onnx")
     if signed:
         quant_node = QuantIdentity(
             bit_width=input_bit_width,
@@ -78,7 +80,7 @@ def test_brevitas_avg_pool_export(
         stride=stride,
         bit_width=bit_width,
         return_quant_tensor=False,
-        float_to_int_impl_type="FLOOR",
+        float_to_int_impl_type=float_to_int_impl_type,
     )
     model_brevitas = torch.nn.Sequential(quant_node, quant_avgpool)
     model_brevitas.eval()
@@ -107,10 +109,8 @@ def test_brevitas_avg_pool_export(
     # reference brevitas output
     ref_output_array = model_brevitas(input_tensor).detach().numpy()
     # finn output
-    idict = {model.graph.input[0].name: input_array}
+    idict = {model.get_first_global_in(): input_array}
     odict = oxe.execute_onnx(model, idict, True)
-    finn_output = odict[model.graph.output[0].name]
+    finn_output = odict[model.get_first_global_out()]
     # compare outputs
     assert np.isclose(ref_output_array, finn_output).all()
-    # cleanup
-    os.remove(export_onnx_path)
