@@ -76,6 +76,8 @@ class ConvolutionInputGenerator(HWCustomOp):
             "parallel_window": ("i", False, 0, {0, 1}),
             # 1D (True) or 2D (False) spatial data
             "is1D": ("i", False, 0),
+            # 3D (True)
+            "is3D": ("i", False, 0),
             # Enable reprogrammable implementation to change FM dimensions,
             # stride, or dilation during runtime (requires parallel_window = 0)
             "dynamic_mode": ("i", False, 0, {0, 1}),
@@ -84,49 +86,91 @@ class ConvolutionInputGenerator(HWCustomOp):
         return my_attrs
 
     def get_normal_input_shape(self, ind=0):
-        ifm_dim_h, ifm_dim_w = self.get_nodeattr("IFMDim")
-        ifm_ch = self.get_nodeattr("IFMChannels")
-        ishape = (1, ifm_dim_h, ifm_dim_w, ifm_ch)
+        if (self.get_nodeattr("is3D")):
+            ifm_dim_d, ifm_dim_h, ifm_dim_w = self.get_nodeattr("IFMDim")
+            ifm_ch = self.get_nodeattr("IFMChannels")
+            ishape = (1, ifm_dim_d, ifm_dim_h, ifm_dim_w, ifm_ch)
+        else:
+            ifm_dim_h, ifm_dim_w = self.get_nodeattr("IFMDim")
+            ifm_ch = self.get_nodeattr("IFMChannels")
+            ishape = (1, ifm_dim_h, ifm_dim_w, ifm_ch)
         return ishape
 
     def get_folded_input_shape(self, ind=0):
-        ifm_dim_h, ifm_dim_w = self.get_nodeattr("IFMDim")
         ifm_ch = self.get_nodeattr("IFMChannels")
         simd = self.get_nodeattr("SIMD")
         assert ifm_ch % simd == 0, "SIMD must divide IFMChannels"
         wf = int(ifm_ch / simd)
-        folded_ishape = (1, ifm_dim_h, ifm_dim_w, wf, simd)
+        
+        if (self.get_nodeattr("is3D")):
+            ifm_dim_d, ifm_dim_h, ifm_dim_w = self.get_nodeattr("IFMDim")
+            folded_ishape = (1, ifm_dim_d, ifm_dim_h, ifm_dim_w, wf, simd)
+        else:
+            ifm_dim_h, ifm_dim_w = self.get_nodeattr("IFMDim")
+            folded_ishape = (1, ifm_dim_h, ifm_dim_w, wf, simd)
         return folded_ishape
 
     def get_normal_output_shape(self, ind=0):
-        k_h, k_w = self.get_nodeattr("ConvKernelDim")
-        ifm_dim_h, ifm_dim_w = self.get_nodeattr("IFMDim")
-        ifm_ch = self.get_nodeattr("IFMChannels")
-        stride_h, stride_w = self.get_nodeattr("Stride")
-        dilation_h, dilation_w = self.get_nodeattr("Dilation")
-        pad = 0
-        ofm_dim_h = compute_conv_output_dim(ifm_dim_h, k_h, stride_h, pad, dilation_h)
-        ofm_dim_w = compute_conv_output_dim(ifm_dim_w, k_w, stride_w, pad, dilation_w)
-        oshape = (1, ofm_dim_h, ofm_dim_w, k_h * k_w * ifm_ch)
+        if (self.get_nodeattr("is3D")):
+            k_d, k_h, k_w = self.get_nodeattr("ConvKernelDim")
+            ifm_dim_d, ifm_dim_h, ifm_dim_w = self.get_nodeattr("IFMDim")
+            ifm_ch = self.get_nodeattr("IFMChannels")
+            stride_d, stride_h, stride_w = self.get_nodeattr("Stride")
+            dilation_d, dilation_h, dilation_w = self.get_nodeattr("Dilation")
+            pad = 0
+            ofm_dim_d = compute_conv_output_dim(ifm_dim_d, k_d, stride_d, pad, dilation_d)
+            ofm_dim_h = compute_conv_output_dim(ifm_dim_h, k_h, stride_h, pad, dilation_h)
+            ofm_dim_w = compute_conv_output_dim(ifm_dim_w, k_w, stride_w, pad, dilation_w)
+            oshape = (1, ofm_dim_h, ofm_dim_h, ofm_dim_w, k_d * k_h * k_w * ifm_ch)        
+        else:
+            k_h, k_w = self.get_nodeattr("ConvKernelDim")
+            ifm_dim_h, ifm_dim_w = self.get_nodeattr("IFMDim")
+            ifm_ch = self.get_nodeattr("IFMChannels")
+            stride_h, stride_w = self.get_nodeattr("Stride")
+            dilation_h, dilation_w = self.get_nodeattr("Dilation")
+            pad = 0
+            ofm_dim_h = compute_conv_output_dim(ifm_dim_h, k_h, stride_h, pad, dilation_h)
+            ofm_dim_w = compute_conv_output_dim(ifm_dim_w, k_w, stride_w, pad, dilation_w)
+            oshape = (1, ofm_dim_h, ofm_dim_w, k_h * k_w * ifm_ch)
         return oshape
 
     def get_folded_output_shape(self, ind=0):
-        k_h, k_w = self.get_nodeattr("ConvKernelDim")
-        ifm_dim_h, ifm_dim_w = self.get_nodeattr("IFMDim")
-        ifm_ch = self.get_nodeattr("IFMChannels")
-        stride_h, stride_w = self.get_nodeattr("Stride")
-        dilation_h, dilation_w = self.get_nodeattr("Dilation")
-        simd = self.get_nodeattr("SIMD")
-        pad = 0
-        ofm_dim_h = compute_conv_output_dim(ifm_dim_h, k_h, stride_h, pad, dilation_h)
-        ofm_dim_w = compute_conv_output_dim(ifm_dim_w, k_w, stride_w, pad, dilation_w)
-        assert ifm_ch % simd == 0, "SIMD must divide IFMChannels"
-        if self.use_parallel_window_output():
-            wf = int((ifm_ch) // simd)
-            folded_oshape = (1, ofm_dim_h, ofm_dim_w, wf, k_h * k_w * simd)
+        if (self.get_nodeattr("is3D")):
+            k_d, k_h, k_w = self.get_nodeattr("ConvKernelDim")
+            ifm_dim_d, ifm_dim_h, ifm_dim_w = self.get_nodeattr("IFMDim")
+            ifm_ch = self.get_nodeattr("IFMChannels")
+            stride_d, stride_h, stride_w = self.get_nodeattr("Stride")
+            dilation_d, dilation_h, dilation_w = self.get_nodeattr("Dilation")
+            simd = self.get_nodeattr("SIMD")
+            pad = 0
+            ofm_dim_d = compute_conv_output_dim(ifm_dim_d, k_d, stride_d, pad, dilation_d)
+            ofm_dim_h = compute_conv_output_dim(ifm_dim_h, k_h, stride_h, pad, dilation_h)
+            ofm_dim_w = compute_conv_output_dim(ifm_dim_w, k_w, stride_w, pad, dilation_w)
+            assert ifm_ch % simd == 0, "SIMD must divide IFMChannels"
+            if self.use_parallel_window_output():
+                wf = int((ifm_ch) // simd)
+                folded_oshape = (1, ofm_dim_d, ofm_dim_h, ofm_dim_w, wf, k_d * k_h * k_w * simd)
+            else:
+                wf = int((k_d * k_h * k_w * ifm_ch) // simd)
+                folded_oshape = (1, ofm_dim_d, ofm_dim_h, ofm_dim_w, wf, simd)
         else:
-            wf = int((k_h * k_w * ifm_ch) // simd)
-            folded_oshape = (1, ofm_dim_h, ofm_dim_w, wf, simd)
+            k_h, k_w = self.get_nodeattr("ConvKernelDim")
+            ifm_dim_h, ifm_dim_w = self.get_nodeattr("IFMDim")
+            ifm_ch = self.get_nodeattr("IFMChannels")
+            stride_h, stride_w = self.get_nodeattr("Stride")
+            dilation_h, dilation_w = self.get_nodeattr("Dilation")
+            simd = self.get_nodeattr("SIMD")
+            pad = 0
+            ofm_dim_h = compute_conv_output_dim(ifm_dim_h, k_h, stride_h, pad, dilation_h)
+            ofm_dim_w = compute_conv_output_dim(ifm_dim_w, k_w, stride_w, pad, dilation_w)
+            assert ifm_ch % simd == 0, "SIMD must divide IFMChannels"
+            if self.use_parallel_window_output():
+                wf = int((ifm_ch) // simd)
+                folded_oshape = (1, ofm_dim_h, ofm_dim_w, wf, k_h * k_w * simd)
+            else:
+                wf = int((k_h * k_w * ifm_ch) // simd)
+                folded_oshape = (1, ofm_dim_h, ofm_dim_w, wf, simd)
+            
         return folded_oshape
 
     def make_shape_compatible_op(self, model):
@@ -167,8 +211,8 @@ class ConvolutionInputGenerator(HWCustomOp):
     def get_outstream_width(self, ind=0):
         if self.use_parallel_window_output():
             # feed all window pixels in parallel
-            k_h, k_w = self.get_nodeattr("ConvKernelDim")
-            return self.get_instream_width() * k_h * k_w
+            k_d, k_h, k_w = self.get_nodeattr("ConvKernelDim")
+            return self.get_instream_width() * k_d * k_h * k_w
         else:
             # if parallel variant not in use: same width for output and input stream
             return self.get_instream_width()
@@ -229,22 +273,41 @@ class ConvolutionInputGenerator(HWCustomOp):
         ishape = inp_values.shape
         inp = helper.make_tensor_value_info(node.input[0], TensorProto.FLOAT, ishape)
         outp = helper.make_tensor_value_info(node.output[0], TensorProto.FLOAT, oshape)
-        im2col_node = helper.make_node(
-            "Im2Col",
-            [node.input[0]],
-            [node.output[0]],
-            domain="qonnx.custom_op.general",
-            stride=[s[0], s[1]],
-            kernel_size=[k[0], k[1]],
-            dilations=[d[0], d[1]],
-            input_shape="(1,{},{},{})".format(ifm_dim[0], ifm_dim[1], ifm_ch),
-        )
-        graph_im2col = helper.make_graph(
-            nodes=[im2col_node],
-            name="single-im2col-exec",
-            inputs=[inp],
-            outputs=[outp],
-        )
+        
+        if (self.get_nodeattr("is3D")):    
+            im2col_node = helper.make_node(
+                "Im2Col",
+                [node.input[0]],
+                [node.output[0]],
+                domain="qonnx.custom_op.general",
+                stride=[s[0], s[1], s[2]],
+                kernel_size=[k[0], k[1], k[2]],
+                dilations=[d[0], d[1], d[2]],
+                input_shape="(1,{},{},{})".format(ifm_dim[0], ifm_dim[1], ifm_dim[2], ifm_ch),
+            )
+            graph_im2col = helper.make_graph(
+                nodes=[im2col_node],
+                name="single-im2col-exec",
+                inputs=[inp],
+                outputs=[outp],
+            )
+        else:
+            im2col_node = helper.make_node(
+                "Im2Col",
+                [node.input[0]],
+                [node.output[0]],
+                domain="qonnx.custom_op.general",
+                stride=[s[0], s[1]],
+                kernel_size=[k[0], k[1]],
+                dilations=[d[0], d[1]],
+                input_shape="(1,{},{},{})".format(ifm_dim[0], ifm_dim[1], ifm_ch),
+            )
+            graph_im2col = helper.make_graph(
+                nodes=[im2col_node],
+                name="single-im2col-exec",
+                inputs=[inp],
+                outputs=[outp],
+            )
 
         opset_version = self.onnx_opset_version
         opset_imports = [helper.make_opsetid("", opset_version)]

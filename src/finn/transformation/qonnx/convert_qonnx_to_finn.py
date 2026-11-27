@@ -37,6 +37,9 @@ from finn.transformation.qonnx.fold_quant_weights import FoldQuantWeights
 from finn.transformation.qonnx.infer_quant_avg_pool_2d import (
     AvgPoolAndTruncToQuantAvgPool,
 )
+from finn.transformation.qonnx.infer_quant_avg_pool_3d import (
+    AvgPoolAndTruncToQuantAvgPool,
+)
 from finn.transformation.qonnx.quant_act_to_multithreshold import (
     ConvertQuantActToMultiThreshold,
     default_filter_function_generator,

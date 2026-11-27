@@ -305,7 +305,7 @@ class AbsorbTransposeIntoMultiThreshold(Transformation):
             node_ind += 1
             if n.op_type == "Transpose" and not model.is_fork_node(n):
                 perms = list(get_by_name(n.attribute, "perm").ints)
-                if perms == [0, 3, 1, 2]:
+                if perms in ([0, 3, 1, 2], [0, 4, 1, 2, 3]):
                     mt_cand = model.find_consumer(n.output[0])
                     if (
                         mt_cand is not None
@@ -314,7 +314,7 @@ class AbsorbTransposeIntoMultiThreshold(Transformation):
                     ):
                         mt_cand_orig_output = mt_cand.output[0]
                         mt = getCustomOp(mt_cand)
-                        mt.set_nodeattr("data_layout", "NHWC")
+                        mt.set_nodeattr("data_layout", "NHWC" if len(perms)==4 else "NDHWC")
                         # Rewire input of MultiThreshold node
                         mt_cand.input[0] = n.input[0]
                         # Make new intermediate tensor
@@ -326,7 +326,10 @@ class AbsorbTransposeIntoMultiThreshold(Transformation):
                         # Create a new ValueInfoProto and set the shape
                         model.set_tensor_shape(intermediate_tensor_name, intermediate_tensor_shape)
                         # Set the tensor layout
-                        model.set_tensor_layout(intermediate_tensor_name, DataLayout.NHWC)
+                        if len(perms) == 4:
+                            model.set_tensor_layout(intermediate_tensor_name, DataLayout.NHWC)
+                        else:
+                            model.set_tensor_layout(intermediate_tensor_name, DataLayout.NDHWC)
                         # Set the tensor FINN datatype
                         model.set_tensor_datatype(
                             intermediate_tensor_name, intermediate_tensor_finn_dtype
@@ -340,7 +343,7 @@ class AbsorbTransposeIntoMultiThreshold(Transformation):
                             "Transpose",
                             [intermediate_tensor_name],
                             [mt_cand_orig_output],
-                            perm=[0, 3, 1, 2],
+                            perm=perms,
                         )
                         graph.node.insert(node_ind + 1, new_transpose)
                         graph_modified = True

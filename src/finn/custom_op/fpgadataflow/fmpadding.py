@@ -64,15 +64,22 @@ class FMPadding(HWCustomOp):
 
     def get_padded_odim(self):
         "Return the padded spatial size of the output."
-        idim_h, idim_w = self.get_nodeattr("ImgDim")
+        if len(self.get_nodeattr("ImgDim")) == 3:
+            idim_d, idim_h, idim_w = self.get_nodeattr("ImgDim")
+        else:
+            idim_h, idim_w = self.get_nodeattr("ImgDim")
         pad = self.get_nodeattr("Padding")
         pad_h = pad[0] + pad[2]
         pad_w = pad[1] + pad[3]
         odim_h = idim_h + pad_h
         odim_w = idim_w + pad_w
-        return [odim_h, odim_w]
+        if len(self.get_nodeattr("ImgDim")) == 3:
+            return [idim_d, odim_h, odim_w]
+        else:
+            return [odim_h, odim_w]
 
     def get_exp_cycles(self):
+        #TODO: Version for 3D
         odim_h, odim_w = self.get_padded_odim()
         channels = self.get_nodeattr("NumChannels")
         simd = self.get_nodeattr("SIMD")
@@ -81,16 +88,23 @@ class FMPadding(HWCustomOp):
         return int(exp_cycles)
 
     def get_normal_input_shape(self, ind=0):
-        idim_h, idim_w = self.get_nodeattr("ImgDim")
         num_ch = self.get_nodeattr("NumChannels")
-        ishape = (1, idim_h, idim_w, num_ch)
+        if len(self.get_nodeattr("ImgDim")) == 3:
+            idim_d, idim_h, idim_w = self.get_nodeattr("ImgDim")
+            ishape = (1, idim_d, idim_h, idim_w, num_ch)
+        else:
+            idim_h, idim_w = self.get_nodeattr("ImgDim")
+            ishape = (1, idim_h, idim_w, num_ch)
         return ishape
 
     def get_normal_output_shape(self, ind=0):
-        odim_h, odim_w = self.get_padded_odim()
         num_ch = self.get_nodeattr("NumChannels")
-
-        oshape = (1, odim_h, odim_w, num_ch)
+        if len(self.get_padded_odim()) == 3:
+            odim_d, odim_h, odim_w = self.get_padded_odim()
+            oshape = (1, odim_d, odim_h, odim_w, num_ch)
+        else:
+            odim_h, odim_w = self.get_padded_odim()
+            oshape = (1, odim_h, odim_w, num_ch)
         return oshape
 
     def get_folded_input_shape(self, ind=0):
