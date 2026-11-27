@@ -32,10 +32,10 @@
 # `-u` is deliberately omitted: optional FINN_SKIP_BOARD_FILES flag may be unset.
 set -eo pipefail
 
-QONNX_COMMIT="4c1f9b4452bb90e743f3bd7e182603fa5096af06"
+QONNX_COMMIT="4a5a388ef679125bf7df7cc75a77fef7fc5e10b2"
 FINN_EXP_COMMIT="0724be21111a21f0d81a072fccc1c446e053f851"
 BREVITAS_COMMIT="06133f4778ecedc77020b5e778022cf4e805bc86"
-HLSLIB_COMMIT="5f0aec0cb089a7dc311bd743258462beb3458f88"
+HLSLIB_COMMIT="cc8db47b59555df8b3993666cf2cfb6b9e57ff5a"
 
 AVNET_BDF_COMMIT="2d49cfc25766f07792c0b314489f21fe916b639b"
 XIL_BDF_COMMIT="8cf4bb674a919ac34e3d99d8d71a9e60af93d14e"
@@ -54,7 +54,7 @@ PYNQ_COMMIT="d90670c69f7b71ea1a5d23aaa3e0ec713ff5fa9f"
 QONNX_URL="https://github.com/ddanag/qonnx.git"
 FINN_EXP_URL="https://github.com/Xilinx/finn-experimental.git"
 BREVITAS_URL="https://github.com/Xilinx/brevitas.git"
-HLSLIB_URL="https://github.com/Xilinx/finn-hlslib.git"
+HLSLIB_URL="https://github.com/ddanag/finn-hlslib.git"
 AVNET_BDF_URL="https://github.com/Avnet/bdf.git"
 XIL_BDF_URL="https://github.com/Xilinx/XilinxBoardStore.git"
 RFSOC4x2_BDF_URL="https://github.com/RealDigitalOrg/RFSoC4x2-BSP.git"
